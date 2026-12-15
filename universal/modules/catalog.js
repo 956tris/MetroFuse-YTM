@@ -103,10 +103,11 @@ export function search(root, limit) {
     playlists:collections.filter(value => value.type === 'playlist').slice(0,limit).map(value => catalog(value,'playlist'))};
 }
 
-export function page(root, id, type) {
+export function page(root, id, type, songs=null) {
   const header = [...renderers(root.header,HEADERS),...renderers(root.contents,HEADERS)].find(value => text(value.title));
   if (!header) return null;
-  const rows = renderers(root.contents,ITEMS), tracks = rows.map(track).filter(Boolean);
+  const rows = type === 'playlist' ? [] : renderers(root.contents,ITEMS);
+  const tracks = type === 'playlist' ? (songs ?? playlistPage(root)).tracks : rows.map(track).filter(Boolean);
   const value = {id,title:text(header.title),credit:credit([...runs(header.straplineTextOne),...runs(header.subtitle)]),artwork:artwork(header)};
   const albums = type === 'artist' ? unique(rows.map(collection).filter(value => value?.type === 'album')).map(value => catalog(value,'album')) : [];
   return catalog(value,type,type === 'playlist' ? tracks : unique(tracks),albums);
@@ -139,7 +140,7 @@ export function home(root) {
 }
 
 function responseActions(root) {
-  return [root.onResponseReceivedActions,root.onResponseReceivedEndpoints,root.actions]
+  return [root.onResponseReceivedActions,root.onResponseReceivedEndpoints,root.onResponseReceivedCommands,root.actions]
     .flatMap(value => renderers(value,new Set(['appendContinuationItemsAction','reloadContinuationItemsCommand'])));
 }
 
@@ -177,9 +178,23 @@ export function homeContinuation(root) {
     .map(continuation).find(Boolean) ?? responseActions(root).map(value => inlineContinuation(value.continuationItems)).find(Boolean) ?? null;
 }
 
-export function library(root) {
+export function playlistPage(root) {
+  const roots=homeRoots(root);
+  const shelf=renderers(roots,new Set(['musicPlaylistShelfRenderer','musicPlaylistShelfContinuation']))[0]
+    ?? renderers(roots,new Set(['musicShelfRenderer','musicShelfContinuation']))[0];
+  const contents=shelf?.contents ?? roots[0];
+  return {tracks:renderers(contents,ITEMS).map(track).filter(Boolean),
+    next:shelf ? continuation(shelf) : inlineContinuation(contents) ?? homeContinuation(root)};
+}
+
+export function library(root,likedSongsOnly=false) {
   if (!root.contents && !root.continuationContents && !responseActions(root).length) throw Error('LIBRARY_CONTENTS_MISSING');
   if (root.responseContext?.mainAppWebResponseContext?.loggedOut === true) throw Error('LIBRARY_SESSION_EXPIRED');
+  if (likedSongsOnly) {
+    const {tracks,next}=playlistPage(root);
+    if (tracks.length>1000) throw Error('LIBRARY_PAGE_LIMIT');
+    return {items:unique(tracks).map(track=>({track})),continuation:next,complete:true};
+  }
   const rows=homeRoots(root).flatMap(value => renderers(value,ITEMS));
   const seen=new Set(), items=rows.map(row => {
     const value=collection(row);

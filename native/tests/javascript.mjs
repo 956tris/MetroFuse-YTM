@@ -115,6 +115,19 @@ const host = {
     assert.equal(body.context.client.hl,isHome ? 'fr' : 'es-ES');
     assert.equal(body.context.client.gl,isHome ? 'FR' : 'ES');
     assert.equal(request.headers.Cookie,authenticated ? 'SAPISID=fixture' : undefined);
+    if (['VLPLlong','VLLM'].includes(body.browseId)) {
+      const rows=Array.from({length:100},(_,i)=>JSON.parse(JSON.stringify(fixture.contents.sectionListRenderer.contents[0])
+        .replaceAll('abcdefghijk',String(i).padStart(11,'0'))));
+      rows.push({continuationItemRenderer:{continuationEndpoint:{continuationCommand:{token:'songs-next'}}}});
+      return {status:200,body:JSON.stringify({header:fixture.header,contents:{sectionListRenderer:{
+        contents:[{musicPlaylistShelfRenderer:{contents:rows}}],
+        continuations:[{nextContinuationData:{continuation:'suggestions'}}]}}})};
+    }
+    if (body.continuation==='songs-next') {
+      assert.equal(body.browseId,undefined);
+      const continuationItems=libraryContinuationResponse.continuationContents.musicShelfContinuation.contents;
+      return {status:200,body:JSON.stringify({onResponseReceivedActions:[{appendContinuationItemsAction:{continuationItems}}]})};
+    }
     if (body.browseId==='FEmusic_liked_videos') return {status:200,headers:{},body:JSON.stringify(libraryResponse)};
     if (body.continuation==='library-next') {
       assert.equal(body.browseId,undefined);
@@ -175,6 +188,16 @@ authenticated = true;
 assert.equal(providers.account.accountName,'Fixture account');
 await providers.search({query:'Fixture',limit:10});
 await providers.catalog.recommendations({identity:{canonicalId:'abcdefghijk'}});
+const longPlaylist=await providers.catalog.playlist('PLlong');
+assert.equal(longPlaylist.tracks.length,101);
+assert.equal(longPlaylist.tracks[100].id,'lmnopqrstuv');
+const likes=await providers.catalog.library({likedSongsOnly:true});
+assert.equal(likes.items.length,100);
+assert.ok(likes.continuation);
+const moreLikes=await providers.catalog.library({likedSongsOnly:true,continuation:likes.continuation});
+assert.equal(moreLikes.items[0].track.id,'lmnopqrstuv');
+assert.equal(moreLikes.items[0].track.extras.likeStatus,'LIKE');
+assert.equal(moreLikes.continuation,null);
 const libraryStart=requests.length;
 let libraryPage=await providers.catalog.library({language:'es-ES',country:'ES'});
 const libraryItems=[...libraryPage.items];

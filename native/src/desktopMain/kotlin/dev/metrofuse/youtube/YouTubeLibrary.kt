@@ -36,7 +36,7 @@ internal class YouTubeLibrary(
                         setLogin = true,
                     )
                 check(response.status.isSuccess()) { "YouTube Music library failed with HTTP ${response.status.value}" }
-                YouTubeCatalog.library(response.bodyAsJsonObjectLimited(MAX_RESPONSE_BYTES))
+                YouTubeCatalog.library(response.bodyAsJsonObjectLimited(MAX_RESPONSE_BYTES), request.likedSongsOnly)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {

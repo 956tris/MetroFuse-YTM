@@ -18,6 +18,7 @@ import dev.metrofuse.api.AudioCapabilities
 import dev.metrofuse.api.AudioQuery
 import dev.metrofuse.api.AudioResult
 import dev.metrofuse.api.AudioSource
+import dev.metrofuse.api.CatalogPlaylist
 import dev.metrofuse.api.CatalogProvider
 import dev.metrofuse.api.HomeRequest
 import dev.metrofuse.api.JsonService
@@ -310,7 +311,25 @@ internal class GuestCatalog(
 
     override suspend fun artist(id: String) = browse(id)?.let { YouTubeCatalog.artist(it, id) }
 
-    override suspend fun playlist(id: String) = browse(if (id.startsWith("VL")) id else "VL$id")?.let { YouTubeCatalog.playlist(it, id) }
+    override suspend fun playlist(id: String): CatalogPlaylist? {
+        val snapshot = tube.sessionSnapshot()
+        val first = browse(if (id.startsWith("VL")) id else "VL$id") ?: return null
+        val songs = YouTubeCatalog.playlistPage(first)
+        val playlist = YouTubeCatalog.playlist(first, id, songs) ?: return null
+        val tracks = playlist.tracks.toMutableList()
+        var next = songs.next
+        val seen = mutableSetOf<String>()
+        while (next != null && tracks.size < 10_000 && seen.add(next)) {
+            if (snapshot != tube.sessionSnapshot()) throw CancellationException("YouTube Music account changed")
+            val response = tube.browse(guestClient.get(), browseId = null, continuation = next, setLogin = tube.hasSapCookieAuth())
+            check(response.status.isSuccess()) { "YouTube Music playlist failed with HTTP ${response.status.value}" }
+            val page = YouTubeCatalog.playlistPage(response.bodyAsJsonObjectLimited(MAX_RESPONSE_BYTES))
+            tracks.addAll(page.tracks.take(10_000 - tracks.size))
+            next = page.next
+        }
+        if (snapshot != tube.sessionSnapshot()) throw CancellationException("YouTube Music account changed")
+        return playlist.copy(tracks = tracks)
+    }
 
     override suspend fun recommendations(request: RecommendationRequest): RecommendationResult {
         val id = videoId(request.identity) ?: return RecommendationResult(emptyList())

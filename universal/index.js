@@ -1,5 +1,5 @@
 /* MetroFuse contributors, GPL-3.0. See SOURCE for provenance and limits. */
-import {videoId,search,page,home,homeContinuation,radio,library,accountName} from './modules/catalog.js';
+import {videoId,search,page,playlistPage,home,homeContinuation,radio,library,accountName} from './modules/catalog.js';
 import {jsonValue,guestMusicContext,selectAudio,signaturePlan} from './modules/media.js';
 import {loginRequest,loginUi,validateCookie,authorization} from './modules/account.js';
 
@@ -78,7 +78,21 @@ async function decipherPlan(value) {
 async function browse(id, type) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,240}$/.test(id)) return null;
   const browseId = type === 'playlist' && !id.startsWith('VL') ? 'VL'+id : id;
-  return page(await api('browse',{browseId}),id,type);
+  const session=cookie, first=await api('browse',{browseId},null,session);
+  if (type !== 'playlist') return page(first,id,type);
+  const songs=playlistPage(first), result=page(first,id,type,songs);
+  if (!result) return null;
+  let next=songs.next;
+  const seen=new Set();
+  while (next && result.tracks.length<10000 && !seen.has(next)) {
+    if (cookie!==session) throw Error('ACCOUNT_CHANGED');
+    seen.add(next);
+    const more=playlistPage(await api('browse',{continuation:next},null,session));
+    result.tracks.push(...more.tracks.slice(0,10000-result.tracks.length));
+    next=more.next;
+  }
+  if (cookie!==session) throw Error('ACCOUNT_CHANGED');
+  return result;
 }
 
 const LIBRARY_CATEGORIES=['FEmusic_liked_videos','FEmusic_liked_albums','FEmusic_library_corpus_artists','FEmusic_liked_playlists'];
@@ -96,7 +110,7 @@ async function accountLibrary(request) {
   }
   let result;
   try {
-    result=library(await api('browse',cursor.token ? {continuation:cursor.token} : {browseId:categories[cursor.section]},null,session,request));
+    result=library(await api('browse',cursor.token ? {continuation:cursor.token} : {browseId:categories[cursor.section]},null,session,request),request.likedSongsOnly);
   } catch (error) {
     if (cookie!==session) throw Error('ACCOUNT_CHANGED');
     result={items:[],complete:false};

@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -96,6 +97,18 @@ class YouTubeLibraryTest {
                             tokens += token
                             val content =
                                 when {
+                                    body["browseId"]?.jsonPrimitive?.contentOrNull in listOf("VLPLlong", "VLLM") -> {
+                                        val source = fixture("youtube-search")
+                                        val row = source["contents"]!!.jsonObject["sectionListRenderer"]!!.jsonObject["contents"]!!.jsonArray.first()
+                                        val songs = (0..99).joinToString(",") { row.toString().replace("abcdefghijk", it.toString().padStart(11, '0')) }
+                                        """
+                                        {"header":${source["header"]},"contents":{"sectionListRenderer":{
+                                          "contents":[{"musicPlaylistShelfRenderer":{"contents":[$songs,
+                                            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"songs-next"}}}}
+                                          ]}}],"continuations":[{"nextContinuationData":{"continuation":"suggestions"}}]}}}
+                                        """.trimIndent()
+                                    }
+
                                     token != null -> {
                                         fixture("youtube-library-continuation").toString()
                                     }
@@ -141,6 +154,18 @@ class YouTubeLibraryTest {
                     assertEquals("pt-BR", client["hl"]?.jsonPrimitive?.content)
                     assertEquals("BR", client["gl"]?.jsonPrimitive?.content)
                 }
+                val playlist = assertNotNull(catalog.playlist("PLlong"))
+                assertEquals(101, playlist.tracks.size)
+                assertEquals("lmnopqrstuv", playlist.tracks.last().id)
+                assertEquals("songs-next", tokens.last())
+                val likes = request.copy(likedSongsOnly = true)
+                val first = catalog.library(likes)
+                assertEquals(100, first.items.size)
+                val more = catalog.library(likes.copy(continuation = assertNotNull(first.continuation)))
+                assertEquals("songs-next", tokens.last())
+                assertEquals("lmnopqrstuv", more.items.single().track?.id)
+                assertEquals("LIKE", more.items.single().track?.extras?.get("likeStatus"))
+                assertNull(more.continuation)
                 assertFailsWith<IllegalArgumentException> { catalog.library(request.copy(continuation = "invalid")) }
             } finally {
                 tube.close()

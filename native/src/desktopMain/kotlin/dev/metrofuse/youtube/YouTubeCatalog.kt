@@ -92,12 +92,33 @@ internal object YouTubeCatalog {
             }
         } ?: track(row)?.let { HomeItem(track = it) }
 
-    fun library(root: JsonObject): LibraryPage {
+    private val playlistShelves = setOf("musicPlaylistShelfRenderer", "musicPlaylistShelfContinuation")
+    private val songShelves = setOf("musicShelfRenderer", "musicShelfContinuation")
+
+    data class PlaylistPage(val tracks: List<Track>, val next: String?)
+
+    fun playlistPage(root: JsonObject): PlaylistPage {
+        // A section list can also contain suggestions with their own continuation.
+        val roots = homeRoots(root).toList()
+        val shelf = roots.firstNotNullOfOrNull { renderers(it, playlistShelves).firstOrNull() }
+            ?: roots.firstNotNullOfOrNull { renderers(it, songShelves).firstOrNull() }
+        val contents = shelf?.get("contents") ?: roots.firstOrNull()
+        val tracks = renderers(contents, itemRenderers).mapNotNull(::track).toList()
+        val next = if (shelf != null) continuation(shelf) else inlineContinuation(contents) ?: homeContinuation(root)
+        return PlaylistPage(tracks, next)
+    }
+
+    fun library(root: JsonObject, likedSongsOnly: Boolean = false): LibraryPage {
         check(root["contents"] != null || root["continuationContents"] != null || responseActions(root).any()) {
             "Missing library contents"
         }
         check(root.obj("responseContext").obj("mainAppWebResponseContext").string("loggedOut") != "true") {
             "YouTube Music library session expired"
+        }
+        if (likedSongsOnly) {
+            val page = playlistPage(root)
+            require(page.tracks.size <= 1000)
+            return LibraryPage(page.tracks.distinctBy(Track::id).map { HomeItem(track = it) }, page.next)
         }
         val items =
             homeRoots(root)
@@ -142,7 +163,7 @@ internal object YouTubeCatalog {
             responseActions(root).mapNotNull { it["continuationItems"] }
 
     private fun responseActions(root: JsonObject): Sequence<JsonObject> =
-        sequenceOf(root["onResponseReceivedActions"], root["onResponseReceivedEndpoints"], root["actions"])
+        sequenceOf(root["onResponseReceivedActions"], root["onResponseReceivedEndpoints"], root["onResponseReceivedCommands"], root["actions"])
             .flatMap { renderers(it, setOf("appendContinuationItemsAction", "reloadContinuationItemsCommand")) }
 
     private fun shelves(root: JsonElement): Sequence<JsonObject> =
@@ -246,26 +267,28 @@ internal object YouTubeCatalog {
     fun playlist(
         root: JsonObject,
         id: String,
-    ): CatalogPlaylist? = page(root, id, Kind.PLAYLIST)?.playlist()
+        songs: PlaylistPage = playlistPage(root),
+    ): CatalogPlaylist? = page(root, id, Kind.PLAYLIST, songs)?.playlist()
 
     private fun page(
         root: JsonObject,
         id: String,
         kind: Kind,
+        songs: PlaylistPage? = null,
     ): Collection? {
         val header =
             sequenceOf(root["header"], root["contents"])
                 .flatMap { renderers(it, headerRenderers) }
                 .firstOrNull { text(it["title"]) != null } ?: return null
         val title = text(header["title"]) ?: return null
-        val rows = renderers(root["contents"], itemRenderers).toList()
+        val rows = if (kind == Kind.PLAYLIST) emptyList() else renderers(root["contents"], itemRenderers).toList()
         return Collection(
             id,
             title,
             kind,
             credit(runs(header["straplineTextOne"]) + runs(header["subtitle"])),
             artwork(header),
-            rows.mapNotNull(::track).let { if (kind == Kind.PLAYLIST) it else it.distinctBy(Track::id) },
+            songs?.tracks ?: rows.mapNotNull(::track).distinctBy(Track::id),
             if (kind ==
                 Kind.ARTIST
             ) {

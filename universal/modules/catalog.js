@@ -1,8 +1,9 @@
-/* Adapted from MetroList's YouTubeItemParser and YouTubeSearchOperations, GPL-3.0. */
+/* Adapted from MetroList's YouTubeItemParser, YouTubeSearchOperations, and YouTubeCanvas, GPL-3.0. */
 const ITEMS = new Set(['musicResponsiveListItemRenderer','musicTwoRowItemRenderer','musicMultiRowListItemRenderer','musicCardShelfRenderer']);
 const HEADERS = new Set(['musicDetailHeaderRenderer','musicResponsiveHeaderRenderer','musicImmersiveHeaderRenderer','musicVisualHeaderRenderer']);
 const SHELVES = new Set(['musicCarouselShelfRenderer','musicShelfRenderer','musicImmersiveCarouselShelfRenderer','gridRenderer','musicGridShelfRenderer','musicCardShelfRenderer']);
 const SHELF_HEADERS = new Set(['musicCarouselShelfBasicHeaderRenderer','musicCarouselShelfHeaderRenderer','musicImmersiveCarouselShelfBasicHeaderRenderer','musicImmersiveCarouselShelfHeaderRenderer','gridHeaderRenderer','musicGridShelfBasicHeaderRenderer']);
+const NOISE_WORDS = new Set(['feat','ft','featuring','official','video','music','audio','lyric','lyrics','hd','4k']);
 
 export function videoId(identity) {
   const identifiers = identity?.identifiers ?? {};
@@ -111,6 +112,144 @@ export function page(root, id, type, songs=null) {
   const value = {id,title:text(header.title),credit:credit([...runs(header.straplineTextOne),...runs(header.subtitle)]),artwork:artwork(header)};
   const albums = type === 'artist' ? unique(rows.map(collection).filter(value => value?.type === 'album')).map(value => catalog(value,'album')) : [];
   return catalog(value,type,type === 'playlist' ? tracks : unique(tracks),albums);
+}
+
+export function artistMetadata(root) {
+  const header = [...renderers(root.header,HEADERS),...renderers(root.contents,HEADERS)].find(value => text(value.title));
+  const descShelf = renderers(root.contents,new Set(['musicDescriptionShelfRenderer']))[0];
+  const biography = text(header?.description) || text(descShelf?.description) || null;
+  const monthlyListeners = text(header?.monthlyListenerCount) ||
+    text(header?.subscriptionButton?.subscribeButtonRenderer?.longSubscriberCountText) ||
+    text(header?.subscriptionButton?.subscribeButtonRenderer?.subscriberCountText) ||
+    text(header?.subtitle) || null;
+  const rows = renderers(root.contents,ITEMS);
+  const collections = unique(rows.map(collection).filter(Boolean));
+  const relatedArtists = collections.filter(v => v.type === 'artist').slice(0,16).map(v => catalog(v,'artist'));
+  const playlists = collections.filter(v => v.type === 'playlist').slice(0,16).map(v => catalog(v,'playlist'));
+  return {
+    ...(biography ? {biography} : {}),
+    ...(monthlyListeners ? {monthlyListeners} : {}),
+    ...(relatedArtists.length ? {relatedArtists} : {}),
+    ...(playlists.length ? {playlists} : {}),
+  };
+}
+
+export function lyricsBrowseId(nextRoot) {
+  const tabs = renderers(nextRoot,new Set(['tabRenderer']));
+  for (const tab of tabs) {
+    const browse = tab.endpoint?.browseEndpoint;
+    const id = browse?.browseId;
+    if (!id) continue;
+    const pageType = browse?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+    if (pageType === 'MUSIC_PAGE_TYPE_TRACK_LYRICS' || id.startsWith('MPLYt') || text(tab.title).toLowerCase() === 'lyrics') {
+      return id;
+    }
+  }
+  return null;
+}
+
+export function parseLyricsPage(browseRoot) {
+  const timed = renderers(browseRoot,new Set(['timedLyricsRenderer']))[0];
+  if (timed && Array.isArray(timed.timedLyricsData) && timed.timedLyricsData.length) {
+    const lines = timed.timedLyricsData
+      .map(entry => {
+        const lineText = String(entry?.lyricLine ?? '').trim();
+        if (!lineText) return null;
+        const start = Number(entry?.cueRange?.startTimeMilliseconds);
+        const end = Number(entry?.cueRange?.endTimeMilliseconds);
+        return {
+          text: lineText,
+          ...(Number.isFinite(start) && start >= 0 ? {timeMs: start} : {}),
+          ...(Number.isFinite(end) && end > start ? {endTimeMs: end} : {}),
+        };
+      })
+      .filter(Boolean);
+    if (lines.length) {
+      return {lines, source: text(timed.sourceMessage) || 'YouTube Music'};
+    }
+  }
+  const shelf = renderers(browseRoot,new Set(['musicDescriptionShelfRenderer']))[0];
+  const rawText = text(shelf?.description);
+  if (!rawText) return null;
+  const lines = rawText.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => ({text: line}));
+  if (!lines.length) return null;
+  return {lines, source: text(shelf?.footer) || 'YouTube Music'};
+}
+
+export function isVideoMusicType(raw) {
+  const upper = String(raw ?? '').toUpperCase().trim();
+  if (!upper) return false;
+  const normalized = upper.replace(/^MUSIC_VIDEO_TYPE_/, '');
+  if (normalized.includes('ATV') || normalized.includes('PODCAST') || normalized.includes('PRIVATELY_OWNED')) return false;
+  return normalized.includes('OMV') || normalized.includes('OFFICIAL_SOURCE') || normalized.includes('UGC')
+    || normalized.includes('USER_GENERATED') || normalized.includes('LIVE') || normalized.includes('VIDEO');
+}
+
+export function counterpartVideoId(nextRoot, sourceVideoId) {
+  if (!sourceVideoId) return null;
+  const wrappers = renderers(nextRoot,new Set(['playlistPanelVideoWrapperRenderer']));
+  for (const wrapper of wrappers) {
+    const primaryId = wrapper.primaryRenderer?.playlistPanelVideoRenderer?.videoId;
+    if (!primaryId || !Array.isArray(wrapper.counterpart)) continue;
+    for (const entry of wrapper.counterpart) {
+      const counterpartId = entry?.counterpartRenderer?.playlistPanelVideoRenderer?.videoId;
+      if (!counterpartId) continue;
+      const forward = sourceVideoId === primaryId;
+      if (!forward && sourceVideoId !== counterpartId) continue;
+      const targetId = forward ? counterpartId : primaryId;
+      if (targetId === sourceVideoId || !videoId({canonicalId:targetId})) continue;
+      const targetType = forward
+        ? entry?.counterpartRenderer?.playlistPanelVideoRenderer?.navigationEndpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType
+        : null;
+      if (!targetType || isVideoMusicType(targetType)) return targetId;
+    }
+  }
+  return null;
+}
+
+function normTokens(value) {
+  return new Set(
+    String(value ?? '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(t => t && !NOISE_WORDS.has(t)),
+  );
+}
+
+export function selectMusicVideoCandidate(targetTrack, candidates, excludeId = null) {
+  const targetTitle = normTokens(targetTrack?.title);
+  if (!targetTitle.size) return null;
+  const targetArtists = normTokens(targetTrack?.artist);
+  const targetDur = Number(targetTrack?.duration ?? targetTrack?.durationMillis ?? 0);
+  let bestId = null, bestScore = -1;
+  for (const cand of candidates ?? []) {
+    const id = videoId({canonicalId: cand.id, identifiers: cand.extras});
+    if (!id || id === excludeId) continue;
+    const type = cand.extras?.musicVideoType;
+    if (type && !isVideoMusicType(type)) continue;
+    const candTitle = normTokens(cand.title);
+    if (!candTitle.size) continue;
+    let overlap = 0;
+    for (const t of targetTitle) if (candTitle.has(t)) overlap++;
+    const titleSim = overlap / Math.max(targetTitle.size, candTitle.size);
+    if (titleSim < 0.6) continue;
+    if (targetArtists.size) {
+      const candArtists = normTokens(cand.artist);
+      if (candArtists.size) {
+        let aOverlap = 0;
+        for (const t of targetArtists) if (candArtists.has(t)) aOverlap++;
+        if (aOverlap === 0) continue;
+      }
+    }
+    const candDur = Number(cand.duration ?? cand.durationMillis ?? 0);
+    if (targetDur > 0 && candDur > 0 && Math.abs(targetDur - candDur) > 90000) continue;
+    const officialBonus = /OMV|OFFICIAL_SOURCE/i.test(String(type ?? '')) ? 0.5 : 0;
+    const score = titleSim + officialBonus;
+    if (score > bestScore) { bestScore = score; bestId = id; }
+  }
+  return bestId;
 }
 
 export function home(root) {

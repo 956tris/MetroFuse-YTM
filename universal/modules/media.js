@@ -1,6 +1,12 @@
 /* MetroFuse contributors, GPL-3.0. See SOURCE. */
 const failure = code => ({error:{code}});
 
+export function extractVisitorData(source) {
+  if (typeof source !== 'string') return null;
+  const match = /"(Cg[A-Za-z0-9_%-]{16,})"/.exec(source);
+  return match ? match[1] : null;
+}
+
 export function guestMusicContext(source) {
   let response;
   try { response = JSON.parse(source.slice(source.indexOf('['))); } catch (_) { return null; }
@@ -87,6 +93,30 @@ export function decipherSignature(value, plan) {
   return parts.join('') || null;
 }
 
+function resolveLocator(format, plan) {
+  let locator = format.url;
+  if (!locator && (format.signatureCipher || format.cipher)) {
+    const cipher = queryParameters(format.signatureCipher ?? format.cipher);
+    if (!cipher?.url) return {error:'INVALID_STREAM_CIPHER'};
+    const signature = cipher.sig ?? cipher.signature ?? decipherSignature(cipher.s,plan);
+    if (!signature) return {error:'SIGNATURE_TRANSFORM_UNAVAILABLE'};
+    locator = cipher.url+(cipher.url.includes('?') ? '&' : '?')+encodeURIComponent(cipher.sp || 'signature')+'='+encodeURIComponent(signature);
+  }
+  if (typeof locator !== 'string' || !/^https:\/\/[^/?#]+\.googlevideo\.com\//.test(locator)) return {error:'INVALID_STREAM_URL'};
+  const parameters = queryParameters(locator.split('?')[1] ?? '');
+  if (parameters?.n) return {error:'N_TRANSFORM_UNAVAILABLE'};
+  const expiry = Number(parameters?.expire)*1000;
+  if (expiry && expiry <= Date.now()+20000) return {error:'STREAM_EXPIRED'};
+  return {locator,expiry:Number.isSafeInteger(expiry) && expiry > 0 ? expiry : null};
+}
+
+export function hasDirectPlayableAudio(player) {
+  if (player?.playabilityStatus?.status !== 'OK') return false;
+  return (player.streamingData?.adaptiveFormats ?? []).some(format =>
+    /^audio\//.test(format.mimeType ?? '') && !format.drmFamilies && !format.drmTrackType &&
+    typeof format.url === 'string' && /^https:\/\/[^/?#]+\.googlevideo\.com\//.test(format.url) && !/[?&]n=/.test(format.url));
+}
+
 export function selectAudio(player, quality = {}, plan = null) {
   if (quality.lossless) return failure('LOSSLESS_UNAVAILABLE');
   if (player?.playabilityStatus?.status !== 'OK') return failure('YOUTUBE_'+String(player?.playabilityStatus?.status ?? 'UNAVAILABLE').replace(/[^A-Z_]/g,''));
@@ -103,27 +133,54 @@ export function selectAudio(player, quality = {}, plan = null) {
   });
   let reason = candidates.length ? 'STREAM_UNAVAILABLE' : (formats.length ? 'FORMAT_UNAVAILABLE' : 'STREAM_UNAVAILABLE');
   for (const format of candidates) {
-    let locator = format.url;
-    if (!locator && (format.signatureCipher || format.cipher)) {
-      const cipher = queryParameters(format.signatureCipher ?? format.cipher);
-      if (!cipher?.url) { reason = 'INVALID_STREAM_CIPHER'; continue; }
-      const signature = cipher.sig ?? cipher.signature ?? decipherSignature(cipher.s,plan);
-      if (!signature) { reason = 'SIGNATURE_TRANSFORM_UNAVAILABLE'; continue; }
-      locator = cipher.url+(cipher.url.includes('?') ? '&' : '?')+encodeURIComponent(cipher.sp || 'signature')+'='+encodeURIComponent(signature);
-    }
-    if (typeof locator !== 'string' || !/^https:\/\/[^/?#]+\.googlevideo\.com\//.test(locator)) { reason = 'INVALID_STREAM_URL'; continue; }
-    const parameters = queryParameters(locator.split('?')[1] ?? '');
-    if (parameters?.n) { reason = 'N_TRANSFORM_UNAVAILABLE'; continue; }
-    const expiry = Number(parameters?.expire)*1000;
-    if (expiry && expiry <= Date.now()+20000) { reason = 'STREAM_EXPIRED'; continue; }
+    const resolved = resolveLocator(format, plan);
+    if (resolved.error) { reason = resolved.error; continue; }
     const bitrate = Number(format.averageBitrate ?? format.bitrate), sampleRate = Number(format.audioSampleRate), contentLength = Number(format.contentLength);
-    return {stream:{transport:'RANGE_HTTP',locator,mimeType:format.mimeType.split(';')[0],codec:/codecs="([^"]+)"/.exec(format.mimeType)?.[1] ?? null,
+    return {stream:{transport:'RANGE_HTTP',locator:resolved.locator,mimeType:format.mimeType.split(';')[0],codec:/codecs="([^"]+)"/.exec(format.mimeType)?.[1] ?? null,
       bitrate:Number.isSafeInteger(bitrate) && bitrate > 0 ? bitrate : null,
       sampleRate:Number.isSafeInteger(sampleRate) && sampleRate > 0 ? sampleRate : null,
       contentLength:Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : null,
       durationSeconds:Number(player.videoDetails?.lengthSeconds) || null,
-      expiresAtMillis:Number.isSafeInteger(expiry) && expiry > 0 ? expiry : null,
+      expiresAtMillis:resolved.expiry,
       attributes:{content:'guest audio',itag:String(format.itag)}}};
   }
   return failure(reason);
+}
+
+export function selectVideo(player, options = {}, plan = null) {
+  if (player?.playabilityStatus?.status !== 'OK') return null;
+  const maxHeight = Math.max(144, Math.min(Number(options.maxHeight) || 1080, 2160));
+  const formats = [...(player.streamingData?.adaptiveFormats ?? []), ...(player.streamingData?.formats ?? [])].filter(format =>
+    /^video\//.test(format.mimeType ?? '') && !format.drmFamilies && !format.drmTrackType && Number(format.height) >= 144);
+  if (!formats.length) return null;
+  const availableHeights = [...new Set(formats.map(f => Number(f.height)).filter(h => h >= 144 && h <= 2160))].sort((a,b) => b-a);
+  const eligible = formats.filter(f => Number(f.height) <= maxHeight);
+  const pool = (eligible.length ? eligible : formats).sort((a,b) => {
+    const heightDiff = Number(b.height) - Number(a.height);
+    if (heightDiff !== 0) return heightDiff;
+    const codecScore = f => /avc1/i.test(f.mimeType ?? '') ? 3 : /vp0?9/i.test(f.mimeType ?? '') ? 2 : /av01/i.test(f.mimeType ?? '') ? 1 : 0;
+    const cDiff = codecScore(b) - codecScore(a);
+    if (cDiff !== 0) return cDiff;
+    return Number(b.averageBitrate ?? b.bitrate ?? 0) - Number(a.averageBitrate ?? a.bitrate ?? 0);
+  });
+  for (const format of pool) {
+    const resolved = resolveLocator(format, plan);
+    if (resolved.error) continue;
+    const bitrate = Number(format.averageBitrate ?? format.bitrate), contentLength = Number(format.contentLength);
+    return {
+      url: resolved.locator,
+      videoId: player.videoDetails?.videoId ?? null,
+      mimeType: format.mimeType.split(';')[0],
+      codecs: /codecs="([^"]+)"/.exec(format.mimeType)?.[1] ?? null,
+      width: Number(format.width) || null,
+      height: Number(format.height) || null,
+      bitrate: Number.isSafeInteger(bitrate) && bitrate > 0 ? bitrate : null,
+      itag: Number(format.itag) || null,
+      contentLengthBytes: Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : null,
+      durationSeconds: Number(player.videoDetails?.lengthSeconds) || null,
+      expiresAtMillis: resolved.expiry,
+      availableHeights,
+    };
+  }
+  return null;
 }

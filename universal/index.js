@@ -1,15 +1,52 @@
 /* MetroFuse contributors, GPL-3.0. See SOURCE for provenance and limits. */
-import {videoId,search,page,playlistPage,home,homeContinuation,radio,library,accountName} from './modules/catalog.js';
-import {jsonValue,guestMusicContext,selectAudio,signaturePlan} from './modules/media.js';
+import {
+  videoId,search,page,playlistPage,home,homeContinuation,radio,library,accountName,
+  artistMetadata,lyricsBrowseId,parseLyricsPage,isVideoMusicType,counterpartVideoId,selectMusicVideoCandidate,
+} from './modules/catalog.js';
+import {
+  jsonValue,guestMusicContext,extractVisitorData,hasDirectPlayableAudio,selectAudio,selectVideo,signaturePlan,
+} from './modules/media.js';
 import {loginRequest,loginUi,validateCookie,authorization} from './modules/account.js';
 
-let host, bootstrapPromise, playerScriptPromise, playerScriptUrl;
+let host, bootstrapPromise, playerScriptPromise, playerScriptUrl, wwwVisitorData, wwwVisitorDataExpires = 0;
 let cookie = null;
 const players = new Map();
-// Guest player profile from InnerTubeX v0.11.7, without account credentials.
-const GUEST_PLAYER = {clientName:'ANDROID_VR',clientVersion:'1.65.10',clientId:'28',osName:'Android',osVersion:'12L',
-  deviceMake:'Oculus',deviceModel:'Quest 3',androidSdkVersion:'32',
-  userAgent:'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip'};
+const videoPlayers = new Map();
+const counterpartCache = new Map();
+
+// Multi-client guest player profiles ordered for full-song streaming past 1 MiB / 60s.
+const GUEST_PLAYER_PROFILES = [
+  {
+    endpoint:'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    clientId:'101',
+    userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+    client:{clientName:'VISIONOS',clientVersion:'0.1',osName:'visionOS',osVersion:'1.3.21O771',deviceMake:'Apple',deviceModel:'RealityDevice14,1'},
+  },
+  {
+    endpoint:'https://music.youtube.com/youtubei/v1/player?prettyPrint=false',
+    clientId:'101',
+    userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    client:{clientName:'VISIONOS',clientVersion:'1.02',osName:'visionOS',osVersion:'26.5.23O471',deviceMake:'Apple',deviceModel:'RealityDevice17,1'},
+  },
+  {
+    endpoint:'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    clientId:'5',
+    userAgent:'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    client:{clientName:'IOS',clientVersion:'20.10.4',deviceMake:'Apple',deviceModel:'iPhone16,2',osName:'iPhone',osVersion:'18.3.2.22D82'},
+  },
+  {
+    endpoint:'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    clientId:'3',
+    userAgent:'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+    client:{clientName:'ANDROID',clientVersion:'20.10.38',osName:'Android',osVersion:'14',androidSdkVersion:34},
+  },
+  {
+    endpoint:'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    clientId:'28',
+    userAgent:'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    client:{clientName:'ANDROID_VR',clientVersion:'1.65.10',osName:'Android',osVersion:'12L',deviceMake:'Oculus',deviceModel:'Quest 3',androidSdkVersion:32},
+  },
+];
 
 async function bootstrap() {
   if (!bootstrapPromise) bootstrapPromise = (async () => {
@@ -17,9 +54,29 @@ async function bootstrap() {
     if (response.status !== 200) throw Error('YouTube Music bootstrap HTTP '+response.status);
     const context = guestMusicContext(response.body);
     if (!context?.client?.clientName || !context.client.clientVersion) throw Error('BOOTSTRAP_UNAVAILABLE');
-    return {context};
+    const visitorData = extractVisitorData(response.body);
+    return {context, visitorData};
   })().catch(error => { bootstrapPromise = null; throw error; });
   return bootstrapPromise;
+}
+
+async function guestVisitorData() {
+  if (wwwVisitorData && wwwVisitorDataExpires > Date.now()) return wwwVisitorData;
+  try {
+    const res = await host.http({url:'https://www.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:10000});
+    if (res.status === 200) {
+      const vd = extractVisitorData(res.body);
+      if (vd) {
+        wwwVisitorData = vd;
+        wwwVisitorDataExpires = Date.now() + 10 * 60 * 1000;
+        return vd;
+      }
+    }
+  } catch {
+    // Fall back to music bootstrap visitorData
+  }
+  const config = await bootstrap().catch(() => null);
+  return config?.visitorData ?? null;
 }
 
 async function api(method, fields, profile = null, sessionCookie = cookie, locale = null) {
@@ -41,18 +98,109 @@ async function api(method, fields, profile = null, sessionCookie = cookie, local
   return JSON.parse(response.body);
 }
 
-async function player(id) {
-  const existing = players.get(id);
+const BOTGUARD_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
+
+async function mintPoTokens(videoIdValue, visitorDataValue) {
+  if (typeof host?.call !== 'function') return null;
+  try {
+    const res = await host.call('attestation.botguard/v1', {
+      requestKey: BOTGUARD_REQUEST_KEY,
+      contentBinding: videoIdValue,
+      sessionBinding: visitorDataValue || undefined,
+    });
+    if (res && (res.poToken || res.sessionPoToken)) return res;
+  } catch {
+    // Host does not support BotGuard attestation
+  }
+  return null;
+}
+
+function appendPoToken(url, poToken) {
+  if (!url || !poToken || /[?&]pot=/.test(url)) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'pot=' + encodeURIComponent(poToken);
+}
+
+async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
+  const config = await bootstrap();
+  const language = (await host.settings.get('contentLanguage')) || config.context.client.hl || 'en';
+  const country = (await host.settings.get('contentCountry')) || config.context.client.gl || 'US';
+  let vd = await guestVisitorData();
+  const att = attestation ?? (await mintPoTokens(id, vd));
+  const sessionPot = att?.sessionPoToken || att?.poToken || null;
+  let lastValue = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const profile of GUEST_PLAYER_PROFILES) {
+      try {
+        const client = {...profile.client, hl:language, gl:country, ...(vd ? {visitorData:vd} : {})};
+        const reqBody = {
+          context:{client, user:{}},
+          videoId:id,
+          contentCheckOk:true,
+          racyCheckOk:true,
+          ...(sessionPot ? {serviceIntegrityDimensions:{poToken:sessionPot}} : {}),
+        };
+        const response = await host.http({
+          url: profile.endpoint,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-YouTube-Client-Name': profile.clientId,
+            'X-YouTube-Client-Version': profile.client.clientVersion,
+            'User-Agent': profile.userAgent,
+            ...(vd ? {'X-Goog-Visitor-Id': vd} : {}),
+          },
+          body: JSON.stringify(reqBody),
+          maxBytes: 2097152,
+          timeoutMs: 10000,
+        });
+        if (response.status !== 200) continue;
+        const parsed = JSON.parse(response.body);
+        lastValue = parsed;
+        if (parsed.videoDetails?.videoId && parsed.videoDetails.videoId !== id) continue;
+        if (requireVideo) {
+          if (selectVideo(parsed, {maxHeight:2160})) return parsed;
+        } else if (hasDirectPlayableAudio(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // Try next profile
+      }
+    }
+    // Rotate visitorData once and retry in case the previous edge egress IP or token was rate-limited
+    wwwVisitorData = null;
+    wwwVisitorDataExpires = 0;
+    vd = await guestVisitorData();
+  }
+  return lastValue;
+}
+
+async function player(id, {requireVideo = false, attestation = null} = {}) {
+  const cache = requireVideo ? videoPlayers : players;
+  const existing = cache.get(id);
   if (existing && existing.expires > Date.now()) return existing.value;
-  const fields = {videoId:id,contentCheckOk:true,racyCheckOk:true};
+  const fields = {
+    videoId:id,
+    contentCheckOk:true,
+    racyCheckOk:true,
+    ...(attestation?.sessionPoToken ? {serviceIntegrityDimensions:{poToken:attestation.sessionPoToken}} : {}),
+  };
   let value = await api('player',fields);
-  if (value.playabilityStatus?.status !== 'OK' || !value.streamingData?.adaptiveFormats?.some(format => /^audio\//.test(format.mimeType ?? ''))) {
-    const guest = await api('player',fields,GUEST_PLAYER);
-    value = guest;
+  const hasAudioFormats = value.playabilityStatus?.status === 'OK' &&
+    value.streamingData?.adaptiveFormats?.some(format => /^audio\//.test(format.mimeType ?? ''));
+  const ready = requireVideo
+    ? Boolean(selectVideo(value, {maxHeight:2160}))
+    : (hasDirectPlayableAudio(value) || (hasAudioFormats && value.streamingData.adaptiveFormats.some(f => !f.url && (f.signatureCipher || f.cipher))));
+  if (!ready) {
+    const guest = await fetchGuestPlayer(id, requireVideo, attestation);
+    if (guest) value = guest;
   }
   if (value.videoDetails?.videoId && value.videoDetails.videoId !== id) throw Error('PLAYER_ID_MISMATCH');
-  players.set(id,{value,expires:Date.now()+30000});
-  while (players.size > 40) players.delete(players.keys().next().value);
+  const cacheable = requireVideo ? Boolean(selectVideo(value, {maxHeight:2160})) : hasDirectPlayableAudio(value);
+  if (cacheable) {
+    cache.set(id,{value,expires:Date.now()+30000});
+    while (cache.size > 40) cache.delete(cache.keys().next().value);
+  }
   return value;
 }
 
@@ -95,6 +243,46 @@ async function browse(id, type) {
   return result;
 }
 
+function trackVideoId(track) {
+  if (!track || typeof track !== 'object') return null;
+  return videoId({
+    canonicalId: track.providerTrackId ?? track.id,
+    identifiers: track.extras ?? track.identifiers ?? {},
+  });
+}
+
+async function resolveMusicVideoId(track) {
+  const sourceId = trackVideoId(track);
+  if (sourceId && isVideoMusicType(track?.extras?.musicVideoType)) return sourceId;
+  const key = JSON.stringify([sourceId, track?.title ?? '', track?.artist ?? '', track?.duration ?? track?.durationMs ?? 0]);
+  const cached = counterpartCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.value;
+
+  let resolved = null;
+  if (sourceId) {
+    try {
+      const nextRes = await api('next', {videoId:sourceId, playlistId:'RDAMVM'+sourceId});
+      resolved = counterpartVideoId(nextRes, sourceId);
+    } catch {}
+    if (!resolved) {
+      try {
+        const nextRes = await api('next', {videoId:sourceId});
+        resolved = counterpartVideoId(nextRes, sourceId);
+      } catch {}
+    }
+  }
+  if (!resolved && track?.title) {
+    try {
+      const q = [track.title, track.artist].filter(Boolean).join(' ');
+      const searchRes = await api('search', {query:q, params:'EgWKAQIQAWoKEAMQBBAJEAoQBQ%3D%3D'});
+      resolved = selectMusicVideoCandidate(track, search(searchRes, 15).tracks, sourceId);
+    } catch {}
+  }
+  counterpartCache.set(key, {value:resolved, expires:Date.now() + (resolved ? 300000 : 60000)});
+  while (counterpartCache.size > 32) counterpartCache.delete(counterpartCache.keys().next().value);
+  return resolved;
+}
+
 const LIBRARY_CATEGORIES=['FEmusic_liked_videos','FEmusic_liked_albums','FEmusic_library_corpus_artists','FEmusic_liked_playlists'];
 async function accountLibrary(request) {
   const session=cookie;
@@ -123,6 +311,56 @@ async function accountLibrary(request) {
   return {...result,items,continuation:next ? prefix+JSON.stringify(next) : null};
 }
 
+function decodeJsSingleQuoted(raw) {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && i + 1 < raw.length) {
+      const next = raw[++i];
+      if (next === 'x' && i + 2 < raw.length) {
+        out += String.fromCharCode(parseInt(raw.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else if (next === 'u' && i + 4 < raw.length) {
+        out += String.fromCharCode(parseInt(raw.slice(i + 1, i + 5), 16));
+        i += 4;
+      } else if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else out += next;
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+async function searchWithFallback(query, limit) {
+  try {
+    return search(await api('search', {query}), limit);
+  } catch (err) {
+    const res = await host.http({
+      url: 'https://music.youtube.com/search?q=' + encodeURIComponent(query),
+      method: 'GET',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        ...(cookie ? {Cookie: cookie} : {}),
+      },
+      maxBytes: 2097152,
+      timeoutMs: 10000,
+    });
+    if (res.status === 200) {
+      const re = /initialData\.push\(\{path:\s*'((?:\\.|[^'\\])*)'[\s\S]*?data:\s*'((?:\\.|[^'\\])*)'/g;
+      let m;
+      while ((m = re.exec(res.body)) !== null) {
+        const path = decodeJsSingleQuoted(m[1]);
+        if (path === '/search' || path.startsWith('/search')) {
+          return search(JSON.parse(decodeJsSingleQuoted(m[2])), limit);
+        }
+      }
+    }
+    throw err;
+  }
+}
+
 globalThis.plugin = {
   async init(context) {
     host = context;
@@ -135,11 +373,12 @@ globalThis.plugin = {
         if (!name) throw Error('ACCOUNT_VERIFICATION_FAILED');
         cookie = candidate;
         players.clear();
+        videoPlayers.clear();
         const state = {loggedIn:true,accountName:name};
         host.loginState(state);
         return state;
       },
-      logout: async () => { cookie=null; players.clear(); host.loginState({loggedIn:false}); }
+      logout: async () => { cookie=null; players.clear(); videoPlayers.clear(); host.loginState({loggedIn:false}); }
     });
     host.home(async request => {
       const session = cookie;
@@ -148,7 +387,7 @@ globalThis.plugin = {
       return {shelves:home(response),continuation:homeContinuation(response)};
     });
     host.search('youtube-music.search',async request => String(request.query ?? '').trim()
-      ? search(await api('search',{query:request.query}),request.limit) : {tracks:[]});
+      ? searchWithFallback(String(request.query).trim(), request.limit) : {tracks:[]});
     host.catalog('youtube-music.catalog',{
       album:id => browse(id,'album'),artist:id => browse(id,'artist'),playlist:id => browse(id,'playlist'),
       library:accountLibrary,
@@ -191,10 +430,88 @@ globalThis.plugin = {
       if (!id) return {error:{code:'IDENTITY_REQUIRED'}};
       if (!await host.settings.get('audioEnabled')) return {error:{code:'AUDIO_DISABLED'}};
       if (request.quality?.lossless) return {error:{code:'LOSSLESS_UNAVAILABLE'}};
-      const value = await player(id), result = selectAudio(value,request.quality);
-      return result.error?.code === 'SIGNATURE_TRANSFORM_UNAVAILABLE'
-        ? selectAudio(value,request.quality,await decipherPlan(value)) : result;
+      const att = await mintPoTokens(id, wwwVisitorData);
+      const value = await player(id, {attestation:att});
+      let result = selectAudio(value,request.quality);
+      if (result.error?.code === 'SIGNATURE_TRANSFORM_UNAVAILABLE') {
+        result = selectAudio(value,request.quality,await decipherPlan(value));
+      }
+      if (result.stream?.locator && att?.poToken) {
+        result = {
+          ...result,
+          stream: {
+            ...result.stream,
+            locator: appendPoToken(result.stream.locator, att.poToken),
+            attributes: {...(result.stream.attributes ?? {}), poToken: att.coldStart ? 'cold-start' : 'botguard'},
+          },
+        };
+      }
+      return result;
     });
+    if (typeof host.lyrics === 'function') {
+      host.lyrics('youtube-music.lyrics', async request => {
+        const id = videoId(request?.identity);
+        if (!id) return null;
+        const nextRes = await api('next', {videoId:id});
+        const browseId = lyricsBrowseId(nextRes);
+        if (!browseId) return null;
+        const browseRes = await api('browse', {browseId});
+        return parseLyricsPage(browseRes);
+      });
+    }
+    if (typeof host.service === 'function') {
+      const canvasHandler = async request => {
+        if ((await host.settings.get('canvasEnabled')) === false) return {};
+        const track = request?.track ?? (typeof host.playerState === 'function' ? host.playerState()?.currentTrack : null);
+        if (!track) return {};
+        const vid = await resolveMusicVideoId(track);
+        if (!vid) return {};
+        const maxHeight = Math.max(144, Math.min(Number(request?.maxHeight) || 720, 1080));
+        const att = await mintPoTokens(vid, wwwVisitorData);
+        const pData = await player(vid, {requireVideo:true, attestation:att});
+        const video = selectVideo(pData, {maxHeight});
+        if (!video?.url) return {};
+        return {...video, url: appendPoToken(video.url, att?.poToken), videoId:vid, source:'youtube_music_video'};
+      };
+      host.service('artwork.video-canvas/v1', canvasHandler);
+      host.service('youtube-music.canvas/v1', canvasHandler);
+
+      host.service('playback.video/v1', async request => {
+        if ((await host.settings.get('videoEnabled')) === false) return {};
+        const track = request?.track ?? (typeof host.playerState === 'function' ? host.playerState()?.currentTrack : null);
+        if (!track) return {};
+        const useCanvasMatch = (await host.settings.get('canvasEnabled')) !== false;
+        const vid = (useCanvasMatch ? await resolveMusicVideoId(track) : null) ?? trackVideoId(track);
+        if (!vid) return {};
+        const allow4k = (await host.settings.get('video4k')) !== false;
+        const cap = allow4k ? 2160 : 1080;
+        const requested = Number(request?.maxHeight);
+        const effectiveMax = Number.isFinite(requested) && requested >= 144 ? Math.min(requested, cap) : cap;
+        const att = await mintPoTokens(vid, wwwVisitorData);
+        const pData = await player(vid, {requireVideo:true, attestation:att});
+        const video = selectVideo(pData, {maxHeight:effectiveMax});
+        if (!video?.url) return {};
+        return {...video, url: appendPoToken(video.url, att?.poToken), videoId:vid};
+      });
+
+      host.service('catalog.artist-metadata/v1', async request => {
+        const id = request?.id;
+        if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,240}$/.test(id)) return {};
+        const root = await api('browse', {browseId:id});
+        return artistMetadata(root);
+      });
+    }
   },
-  dispose() { cookie = null; players.clear(); bootstrapPromise = null; playerScriptPromise = null; playerScriptUrl = null; host = null; }
+  dispose() {
+    cookie = null;
+    players.clear();
+    videoPlayers.clear();
+    counterpartCache.clear();
+    bootstrapPromise = null;
+    playerScriptPromise = null;
+    playerScriptUrl = null;
+    wwwVisitorData = null;
+    wwwVisitorDataExpires = 0;
+    host = null;
+  }
 };

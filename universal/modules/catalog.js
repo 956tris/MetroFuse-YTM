@@ -371,5 +371,7 @@ export function radio(root) {
 }
 
 export function accountName(root) {
-  return renderers(root,new Set(['activeAccountHeaderRenderer'])).map(value => text(value.accountName)).find(Boolean) || null;
+  return renderers(root,new Set(['activeAccountHeaderRenderer']))
+    .map(value => text(value.accountName) || text(value.channelHandle) || text(value.email))
+    .find(Boolean) || null;
 }

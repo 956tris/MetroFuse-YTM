@@ -122,14 +122,27 @@ export function selectAudio(player, quality = {}, plan = null) {
   if (player?.playabilityStatus?.status !== 'OK') return failure('YOUTUBE_'+String(player?.playabilityStatus?.status ?? 'UNAVAILABLE').replace(/[^A-Z_]/g,''));
   const formats = (player.streamingData?.adaptiveFormats ?? []).filter(format =>
     /^audio\//.test(format.mimeType ?? '') && !format.drmFamilies && !format.drmTrackType);
+  const preset = String(quality.preset ?? 'AUTO').toUpperCase();
+  const preferences = quality.preferredCodecs ?? [];
+  const rank = format => { const index = preferences.findIndex(codec => format.mimeType?.includes(codec)); return index < 0 ? preferences.length : index; };
+  const isOpus = format => /opus/i.test(format.mimeType ?? '');
+  const bitrateOf = format => Number(format.averageBitrate ?? format.bitrate ?? 0);
   const candidates = formats.filter(format => {
-    const bitrate = Number(format.averageBitrate ?? format.bitrate);
+    const bitrate = bitrateOf(format);
     return (!quality.maxBitrate || (bitrate > 0 && bitrate <= quality.maxBitrate))
-      && (quality.preset !== 'MP4' || /^audio\/mp4/.test(format.mimeType));
+      && (preset !== 'MP4' || /^audio\/mp4/.test(format.mimeType));
   }).sort((first,second) => {
-    const preferences = quality.preferredCodecs ?? [];
-    const rank = format => { const index = preferences.findIndex(codec => format.mimeType?.includes(codec)); return index < 0 ? preferences.length : index; };
-    return rank(first)-rank(second) || (quality.preset === 'LOW' ? 1 : -1)*(Number(first.averageBitrate ?? first.bitrate ?? 0)-Number(second.averageBitrate ?? second.bitrate ?? 0));
+    const prefDiff = rank(first) - rank(second);
+    if (prefDiff !== 0) return prefDiff;
+    const b1 = bitrateOf(first), b2 = bitrateOf(second);
+    if (preset === 'LOW') return b1 - b2 || (isOpus(second) ? 1 : 0) - (isOpus(first) ? 1 : 0);
+    if (preset === 'AUTO' && !quality.maxBitrate) {
+      const target = 128000;
+      const d1 = Math.abs(b1 - target), d2 = Math.abs(b2 - target);
+      if (d1 !== d2) return d1 - d2;
+      return (isOpus(second) ? 1 : 0) - (isOpus(first) ? 1 : 0);
+    }
+    return b2 - b1 || (isOpus(second) ? 1 : 0) - (isOpus(first) ? 1 : 0);
   });
   let reason = candidates.length ? 'STREAM_UNAVAILABLE' : (formats.length ? 'FORMAT_UNAVAILABLE' : 'STREAM_UNAVAILABLE');
   for (const format of candidates) {
@@ -150,37 +163,57 @@ export function selectAudio(player, quality = {}, plan = null) {
 export function selectVideo(player, options = {}, plan = null) {
   if (player?.playabilityStatus?.status !== 'OK') return null;
   const maxHeight = Math.max(144, Math.min(Number(options.maxHeight) || 1080, 2160));
+  const preferredCodecs = Array.isArray(options.preferredCodecs) ? options.preferredCodecs.map(c => String(c).toLowerCase()) : [];
   const formats = [...(player.streamingData?.adaptiveFormats ?? []), ...(player.streamingData?.formats ?? [])].filter(format =>
     /^video\//.test(format.mimeType ?? '') && !format.drmFamilies && !format.drmTrackType && Number(format.height) >= 144);
   if (!formats.length) return null;
-  const availableHeights = [...new Set(formats.map(f => Number(f.height)).filter(h => h >= 144 && h <= 2160))].sort((a,b) => b-a);
-  const eligible = formats.filter(f => Number(f.height) <= maxHeight);
-  const pool = (eligible.length ? eligible : formats).sort((a,b) => {
+
+  const codecScore = f => {
+    const m = (f.mimeType ?? '').toLowerCase();
+    if (preferredCodecs.length) {
+      const idx = preferredCodecs.findIndex(c => m.includes(c));
+      if (idx >= 0) return preferredCodecs.length - idx + 10;
+    }
+    return /avc1/.test(m) ? 3 : /vp0?9/.test(m) ? 2 : /av01/.test(m) ? 1 : 0;
+  };
+  const sortFormats = list => [...list].sort((a,b) => {
     const heightDiff = Number(b.height) - Number(a.height);
     if (heightDiff !== 0) return heightDiff;
-    const codecScore = f => /avc1/i.test(f.mimeType ?? '') ? 3 : /vp0?9/i.test(f.mimeType ?? '') ? 2 : /av01/i.test(f.mimeType ?? '') ? 1 : 0;
     const cDiff = codecScore(b) - codecScore(a);
     if (cDiff !== 0) return cDiff;
+    const fpsDiff = (Number(b.fps) || 0) - (Number(a.fps) || 0);
+    if (fpsDiff !== 0) return fpsDiff;
     return Number(b.averageBitrate ?? b.bitrate ?? 0) - Number(a.averageBitrate ?? a.bitrate ?? 0);
   });
-  for (const format of pool) {
+
+  // Resolve best playable variant per height so players can switch resolutions cleanly
+  const variantByHeight = new Map();
+  for (const format of sortFormats(formats)) {
+    const h = Number(format.height);
+    if (!(h >= 144 && h <= 2160) || variantByHeight.has(h)) continue;
     const resolved = resolveLocator(format, plan);
     if (resolved.error) continue;
     const bitrate = Number(format.averageBitrate ?? format.bitrate), contentLength = Number(format.contentLength);
-    return {
+    variantByHeight.set(h, {
       url: resolved.locator,
       videoId: player.videoDetails?.videoId ?? null,
       mimeType: format.mimeType.split(';')[0],
       codecs: /codecs="([^"]+)"/.exec(format.mimeType)?.[1] ?? null,
       width: Number(format.width) || null,
-      height: Number(format.height) || null,
+      height: h,
+      fps: Number(format.fps) || null,
       bitrate: Number.isSafeInteger(bitrate) && bitrate > 0 ? bitrate : null,
       itag: Number(format.itag) || null,
       contentLengthBytes: Number.isSafeInteger(contentLength) && contentLength > 0 ? contentLength : null,
       durationSeconds: Number(player.videoDetails?.lengthSeconds) || null,
       expiresAtMillis: resolved.expiry,
-      availableHeights,
-    };
+    });
   }
-  return null;
+  if (!variantByHeight.size) return null;
+
+  const availableHeights = [...variantByHeight.keys()].sort((a,b) => b-a);
+  const chosenHeight = availableHeights.find(h => h <= maxHeight) ?? availableHeights[availableHeights.length - 1];
+  const chosen = variantByHeight.get(chosenHeight);
+  const variants = availableHeights.map(h => variantByHeight.get(h));
+  return { ...chosen, availableHeights, variants };
 }

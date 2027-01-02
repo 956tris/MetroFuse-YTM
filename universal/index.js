@@ -8,10 +8,49 @@ import {
 } from './modules/media.js';
 import {loginRequest,loginUi,validateCookie,authorization} from './modules/account.js';
 
+const PLAYER_CACHE_TTL_MS = 20 * 60 * 1000;
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function createTtlCache(ttlMs, maxEntries) {
+  const map = new Map();
+  return {
+    get(key) {
+      const existing = map.get(key);
+      if (!existing) return undefined;
+      if (existing.expires <= Date.now()) {
+        map.delete(key);
+        return undefined;
+      }
+      map.delete(key);
+      map.set(key, existing);
+      return existing.value;
+    },
+    set(key, value) {
+      map.delete(key);
+      map.set(key, {value, expires: Date.now() + ttlMs});
+      while (map.size > maxEntries) map.delete(map.keys().next().value);
+    },
+    clear() { map.clear(); }
+  };
+}
+
+function dedupe(inflight, key, fn) {
+  const existing = inflight.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve().then(fn).finally(() => inflight.delete(key));
+  inflight.set(key, promise);
+  return promise;
+}
+
 let host, bootstrapPromise, playerScriptPromise, playerScriptUrl, wwwVisitorData, wwwVisitorDataExpires = 0;
 let cookie = null;
-const players = new Map();
-const videoPlayers = new Map();
+let lastWorkingGuestProfile = 0;
+const players = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
+const videoPlayers = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
+const searchCache = createTtlCache(SEARCH_CACHE_TTL_MS, 100);
+const inflightPlayers = new Map();
+const inflightVideoPlayers = new Map();
+const inflightSearches = new Map();
 const counterpartCache = new Map();
 
 // Multi-client guest player profiles ordered for full-song streaming past 1 MiB / 60s.
@@ -50,7 +89,7 @@ const GUEST_PLAYER_PROFILES = [
 
 async function bootstrap() {
   if (!bootstrapPromise) bootstrapPromise = (async () => {
-    const response = await host.http({url:'https://music.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:10000});
+    const response = await host.http({url:'https://music.youtube.com/sw.js_data',followRedirects:true,maxBytes:2097152,timeoutMs:8000});
     if (response.status !== 200) throw Error('YouTube Music bootstrap HTTP '+response.status);
     const context = guestMusicContext(response.body);
     if (!context?.client?.clientName || !context.client.clientVersion) throw Error('BOOTSTRAP_UNAVAILABLE');
@@ -63,7 +102,7 @@ async function bootstrap() {
 async function guestVisitorData() {
   if (wwwVisitorData && wwwVisitorDataExpires > Date.now()) return wwwVisitorData;
   try {
-    const res = await host.http({url:'https://www.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:10000});
+    const res = await host.http({url:'https://www.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:8000});
     if (res.status === 200) {
       const vd = extractVisitorData(res.body);
       if (vd) {
@@ -93,7 +132,7 @@ async function api(method, fields, profile = null, sessionCookie = cookie, local
       'X-YouTube-Client-Version':context.client.clientVersion,Origin:'https://music.youtube.com','X-Origin':'https://music.youtube.com',Referer:'https://music.youtube.com/',
       ...(profile?.userAgent && {'User-Agent':profile.userAgent}),
       ...(sessionCookie && !profile && {Cookie:sessionCookie,Authorization:authorization(sessionCookie),'X-Goog-AuthUser':'0'})},
-    body:JSON.stringify({context,...fields}),maxBytes:2097152,timeoutMs:10000});
+    body:JSON.stringify({context,...fields}),maxBytes:2097152,timeoutMs:8000});
   if (response.status !== 200) throw Error('YouTube Music '+method+' HTTP '+response.status);
   return JSON.parse(response.body);
 }
@@ -129,8 +168,13 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
   const sessionPot = att?.sessionPoToken || att?.poToken || null;
   let lastValue = null;
 
+  const orderedProfiles = lastWorkingGuestProfile > 0
+    ? [GUEST_PLAYER_PROFILES[lastWorkingGuestProfile], ...GUEST_PLAYER_PROFILES.filter((_, i) => i !== lastWorkingGuestProfile)]
+    : GUEST_PLAYER_PROFILES;
+
   for (let attempt = 0; attempt < 2; attempt++) {
-    for (const profile of GUEST_PLAYER_PROFILES) {
+    for (let i = 0; i < orderedProfiles.length; i++) {
+      const profile = orderedProfiles[i];
       try {
         const client = {...profile.client, hl:language, gl:country, ...(vd ? {visitorData:vd} : {})};
         const reqBody = {
@@ -152,56 +196,58 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
           },
           body: JSON.stringify(reqBody),
           maxBytes: 2097152,
-          timeoutMs: 10000,
+          timeoutMs: 8000,
         });
         if (response.status !== 200) continue;
         const parsed = JSON.parse(response.body);
         lastValue = parsed;
         if (parsed.videoDetails?.videoId && parsed.videoDetails.videoId !== id) continue;
-        if (requireVideo) {
-          if (selectVideo(parsed, {maxHeight:2160})) return parsed;
-        } else if (hasDirectPlayableAudio(parsed)) {
+        const ok = requireVideo ? Boolean(selectVideo(parsed, {maxHeight:2160})) : hasDirectPlayableAudio(parsed);
+        if (ok) {
+          lastWorkingGuestProfile = GUEST_PLAYER_PROFILES.indexOf(profile);
           return parsed;
         }
       } catch {
         // Try next profile
       }
     }
-    // Rotate visitorData once and retry in case the previous edge egress IP or token was rate-limited
-    wwwVisitorData = null;
-    wwwVisitorDataExpires = 0;
-    vd = await guestVisitorData();
+    if (attempt === 0) {
+      // Rotate visitorData once and retry in case the previous edge egress IP or token was rate-limited
+      wwwVisitorData = null;
+      wwwVisitorDataExpires = 0;
+      vd = await guestVisitorData();
+    }
   }
   return lastValue;
 }
 
 async function player(id, {requireVideo = false, attestation = null} = {}) {
   const cache = requireVideo ? videoPlayers : players;
+  const inflight = requireVideo ? inflightVideoPlayers : inflightPlayers;
   const existing = cache.get(id);
-  if (existing && existing.expires > Date.now()) return existing.value;
-  const fields = {
-    videoId:id,
-    contentCheckOk:true,
-    racyCheckOk:true,
-    ...(attestation?.sessionPoToken ? {serviceIntegrityDimensions:{poToken:attestation.sessionPoToken}} : {}),
-  };
-  let value = await api('player',fields);
-  const hasAudioFormats = value.playabilityStatus?.status === 'OK' &&
-    value.streamingData?.adaptiveFormats?.some(format => /^audio\//.test(format.mimeType ?? ''));
-  const ready = requireVideo
-    ? Boolean(selectVideo(value, {maxHeight:2160}))
-    : (hasDirectPlayableAudio(value) || (hasAudioFormats && value.streamingData.adaptiveFormats.some(f => !f.url && (f.signatureCipher || f.cipher))));
-  if (!ready) {
-    const guest = await fetchGuestPlayer(id, requireVideo, attestation);
-    if (guest) value = guest;
-  }
-  if (value.videoDetails?.videoId && value.videoDetails.videoId !== id) throw Error('PLAYER_ID_MISMATCH');
-  const cacheable = requireVideo ? Boolean(selectVideo(value, {maxHeight:2160})) : hasDirectPlayableAudio(value);
-  if (cacheable) {
-    cache.set(id,{value,expires:Date.now()+30000});
-    while (cache.size > 40) cache.delete(cache.keys().next().value);
-  }
-  return value;
+  if (existing !== undefined) return existing;
+  return dedupe(inflight, id, async () => {
+    const fields = {
+      videoId:id,
+      contentCheckOk:true,
+      racyCheckOk:true,
+      ...(attestation?.sessionPoToken ? {serviceIntegrityDimensions:{poToken:attestation.sessionPoToken}} : {}),
+    };
+    let value = await api('player',fields);
+    const hasAudioFormats = value.playabilityStatus?.status === 'OK' &&
+      value.streamingData?.adaptiveFormats?.some(format => /^audio\//.test(format.mimeType ?? ''));
+    const ready = requireVideo
+      ? Boolean(selectVideo(value, {maxHeight:2160}))
+      : (hasDirectPlayableAudio(value) || (hasAudioFormats && value.streamingData.adaptiveFormats.some(f => !f.url && (f.signatureCipher || f.cipher))));
+    if (!ready) {
+      const guest = await fetchGuestPlayer(id, requireVideo, attestation);
+      if (guest) value = guest;
+    }
+    if (value.videoDetails?.videoId && value.videoDetails.videoId !== id) throw Error('PLAYER_ID_MISMATCH');
+    const cacheable = requireVideo ? Boolean(selectVideo(value, {maxHeight:2160})) : hasDirectPlayableAudio(value);
+    if (cacheable) cache.set(id, value);
+    return value;
+  });
 }
 
 async function decipherPlan(value) {
@@ -334,31 +380,40 @@ function decodeJsSingleQuoted(raw) {
 }
 
 async function searchWithFallback(query, limit) {
-  try {
-    return search(await api('search', {query}), limit);
-  } catch (err) {
-    const res = await host.http({
-      url: 'https://music.youtube.com/search?q=' + encodeURIComponent(query),
-      method: 'GET',
-      headers: {
-        Accept: 'text/html,application/xhtml+xml',
-        ...(cookie ? {Cookie: cookie} : {}),
-      },
-      maxBytes: 2097152,
-      timeoutMs: 10000,
-    });
-    if (res.status === 200) {
-      const re = /initialData\.push\(\{path:\s*'((?:\\.|[^'\\])*)'[\s\S]*?data:\s*'((?:\\.|[^'\\])*)'/g;
-      let m;
-      while ((m = re.exec(res.body)) !== null) {
-        const path = decodeJsSingleQuoted(m[1]);
-        if (path === '/search' || path.startsWith('/search')) {
-          return search(JSON.parse(decodeJsSingleQuoted(m[2])), limit);
+  const key = (cookie ? 'auth:' : 'guest:') + String(limit ?? '') + ':' + query.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached !== undefined) return cached;
+  return dedupe(inflightSearches, key, async () => {
+    let result;
+    try {
+      result = search(await api('search', {query}), limit);
+    } catch (err) {
+      const res = await host.http({
+        url: 'https://music.youtube.com/search?q=' + encodeURIComponent(query),
+        method: 'GET',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          ...(cookie ? {Cookie: cookie} : {}),
+        },
+        maxBytes: 2097152,
+        timeoutMs: 8000,
+      });
+      if (res.status === 200) {
+        const re = /initialData\.push\(\{path:\s*'((?:\\.|[^'\\])*)'[\s\S]*?data:\s*'((?:\\.|[^'\\])*)'/g;
+        let m;
+        while ((m = re.exec(res.body)) !== null) {
+          const path = decodeJsSingleQuoted(m[1]);
+          if (path === '/search' || path.startsWith('/search')) {
+            result = search(JSON.parse(decodeJsSingleQuoted(m[2])), limit);
+            break;
+          }
         }
       }
+      if (!result) throw err;
     }
-    throw err;
-  }
+    searchCache.set(key, result);
+    return result;
+  });
 }
 
 globalThis.plugin = {
@@ -374,11 +429,24 @@ globalThis.plugin = {
         cookie = candidate;
         players.clear();
         videoPlayers.clear();
+        searchCache.clear();
+        inflightPlayers.clear();
+        inflightVideoPlayers.clear();
+        inflightSearches.clear();
         const state = {loggedIn:true,accountName:name};
         host.loginState(state);
         return state;
       },
-      logout: async () => { cookie=null; players.clear(); videoPlayers.clear(); host.loginState({loggedIn:false}); }
+      logout: async () => {
+        cookie=null;
+        players.clear();
+        videoPlayers.clear();
+        searchCache.clear();
+        inflightPlayers.clear();
+        inflightVideoPlayers.clear();
+        inflightSearches.clear();
+        host.loginState({loggedIn:false});
+      }
     });
     host.home(async request => {
       const session = cookie;
@@ -406,9 +474,21 @@ globalThis.plugin = {
         if (!id) return {tracks:[]};
         if (request.continuation != null && (typeof request.continuation !== 'string' || request.continuation.length > 16384)) throw Error('INVALID_CONTINUATION');
         const session = cookie;
-        const response = radio(await api('next',request.continuation ? {continuation:request.continuation} : {videoId:id,playlistId:'RDAMVM'+id}));
+        const max = Math.max(1,Math.min(Number(request.limit) || 100,100));
+        let response = {tracks:[],continuation:null};
+        if (request.continuation) {
+          try {
+            response = radio(await api('next',{continuation:request.continuation},null,session));
+          } catch {}
+        }
+        if (!response.tracks.length) {
+          response = radio(await api('next',{videoId:id,playlistId:'RDAMVM'+id},null,session));
+        }
+        if (!response.tracks.length) {
+          response = radio(await api('next',{videoId:id,playlistId:'RD'+id},null,session));
+        }
         if (cookie !== session) throw Error('ACCOUNT_CHANGED');
-        return {...response,tracks:response.tracks.slice(0,Math.max(1,Math.min(Number(request.limit) || 100,100)))};
+        return {...response,tracks:response.tracks.slice(0,max)};
       }
     });
     host.metadataSource('youtube-music.metadata',async request => {
@@ -430,8 +510,9 @@ globalThis.plugin = {
       if (!id) return {error:{code:'IDENTITY_REQUIRED'}};
       if (!await host.settings.get('audioEnabled')) return {error:{code:'AUDIO_DISABLED'}};
       if (request.quality?.lossless) return {error:{code:'LOSSLESS_UNAVAILABLE'}};
-      const att = await mintPoTokens(id, wwwVisitorData);
-      const value = await player(id, {attestation:att});
+      const cachedPlayer = players.get(id);
+      const att = cachedPlayer !== undefined ? null : await mintPoTokens(id, wwwVisitorData);
+      const value = cachedPlayer !== undefined ? cachedPlayer : await player(id, {attestation:att});
       let result = selectAudio(value,request.quality);
       if (result.error?.code === 'SIGNATURE_TRANSFORM_UNAVAILABLE') {
         result = selectAudio(value,request.quality,await decipherPlan(value));
@@ -489,9 +570,12 @@ globalThis.plugin = {
         const effectiveMax = Number.isFinite(requested) && requested >= 144 ? Math.min(requested, cap) : cap;
         const att = await mintPoTokens(vid, wwwVisitorData);
         const pData = await player(vid, {requireVideo:true, attestation:att});
-        const video = selectVideo(pData, {maxHeight:effectiveMax});
+        const video = selectVideo(pData, {maxHeight:effectiveMax, preferredCodecs:request?.preferredCodecs});
         if (!video?.url) return {};
-        return {...video, url: appendPoToken(video.url, att?.poToken), videoId:vid};
+        const variants = Array.isArray(video.variants)
+          ? video.variants.map(v => ({...v, url: appendPoToken(v.url, att?.poToken)}))
+          : undefined;
+        return {...video, url: appendPoToken(video.url, att?.poToken), ...(variants ? {variants} : {}), videoId:vid};
       });
 
       host.service('catalog.artist-metadata/v1', async request => {
@@ -504,8 +588,13 @@ globalThis.plugin = {
   },
   dispose() {
     cookie = null;
+    lastWorkingGuestProfile = 0;
     players.clear();
     videoPlayers.clear();
+    searchCache.clear();
+    inflightPlayers.clear();
+    inflightVideoPlayers.clear();
+    inflightSearches.clear();
     counterpartCache.clear();
     bootstrapPromise = null;
     playerScriptPromise = null;

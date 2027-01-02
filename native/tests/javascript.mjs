@@ -73,6 +73,16 @@ assert.equal(media.selectAudio(player,{preset:'MP4'}).stream.codec,'mp4a.40.2');
 assert.equal(media.selectAudio(player,{maxBitrate:130000}).stream.bitrate,128000);
 assert.equal(media.selectAudio(player,{maxBitrate:100000}).error.code,'FORMAT_UNAVAILABLE');
 assert.equal(media.selectAudio(player,{lossless:true}).error.code,'LOSSLESS_UNAVAILABLE');
+const richPlayer = {playabilityStatus:{status:'OK'},videoDetails:{videoId:'abcdefghijk',lengthSeconds:'241'},streamingData:{adaptiveFormats:[
+  {itag:249,mimeType:'audio/webm; codecs="opus"',bitrate:50000,audioSampleRate:'48000',url:'https://fixture.googlevideo.com/videoplayback?expire=4102444800'},
+  {itag:250,mimeType:'audio/webm; codecs="opus"',bitrate:70000,audioSampleRate:'48000',url:'https://fixture.googlevideo.com/videoplayback?expire=4102444800'},
+  {itag:140,mimeType:'audio/mp4; codecs="mp4a.40.2"',bitrate:128000,audioSampleRate:'44100',url:'https://fixture.googlevideo.com/videoplayback?expire=4102444800'},
+  {itag:251,mimeType:'audio/webm; codecs="opus"',bitrate:160000,audioSampleRate:'48000',url:'https://fixture.googlevideo.com/videoplayback?expire=4102444800'}
+]}};
+assert.equal(media.selectAudio(richPlayer,{preset:'LOW'}).stream.bitrate,50000);
+assert.equal(media.selectAudio(richPlayer,{preset:'LOW'}).stream.codec,'opus');
+assert.equal(media.selectAudio(richPlayer,{preset:'AUTO'}).stream.bitrate,128000);
+assert.equal(media.selectAudio(richPlayer,{preset:'HIGH'}).stream.bitrate,160000);
 const ciphered = structuredClone(player);
 ciphered.streamingData.adaptiveFormats = [{itag:140,mimeType:'audio/mp4',signatureCipher:'url='+encodeURIComponent('https://fixture.googlevideo.com/videoplayback?expire=4102444800')+'&sp=sig&s=abcdef'}];
 assert.equal(media.selectAudio(ciphered).error.code,'SIGNATURE_TRANSFORM_UNAVAILABLE');
@@ -157,8 +167,14 @@ const host = {
 };
 await globalThis.plugin.init(host);
 assert.equal((await providers.search({query:'Fixture',limit:10})).tracks[0].title,'Fixture track');
+const afterSearch = requests.length;
+assert.equal((await providers.search({query:'fixture',limit:10})).tracks[0].title,'Fixture track');
+assert.equal(requests.length,afterSearch);
 assert.equal((await providers.catalog.playlist('PLfixture')).tracks.length,2);
 assert.equal((await providers.audio({identity:{canonicalId:'abcdefghijk'},quality:{preset:'HIGH'}})).stream.codec,'opus');
+const afterAudio = requests.length;
+assert.equal((await providers.audio({identity:{canonicalId:'abcdefghijk'},quality:{preset:'LOW'}})).stream.codec,'mp4a.40.2');
+assert.equal(requests.length,afterAudio);
 assert.equal(requests.filter(request => request.url.endsWith('/sw.js_data')).length,1);
 const homePage = await providers.home({language:'fr',country:'FR'});
 assert.equal(homePage.shelves[0].items[0].track.id,'abcdefghijk');

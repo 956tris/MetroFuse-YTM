@@ -35,10 +35,17 @@ function sapisid(cookie) {
 }
 
 export function authorization(cookie, now = Date.now()) {
-  const secret = sapisid(cookie);
-  if (!secret) throw Error('AUTHENTICATION_COOKIE_MISSING');
+  const values = Object.fromEntries(cookie.split(';').map(part => {
+    const index = part.indexOf('=');
+    return [part.slice(0,index).trim(),part.slice(index+1).trim()];
+  }).filter(([name,value]) => name && value));
   const timestamp = Math.floor(now/1000);
-  return 'SAPISIDHASH '+timestamp+'_'+sha1(timestamp+' '+secret+' https://music.youtube.com');
+  const parts = [];
+  if (values.SAPISID) parts.push('SAPISIDHASH '+timestamp+'_'+sha1(timestamp+' '+values.SAPISID+' https://music.youtube.com'));
+  if (values['__Secure-1PAPISID']) parts.push('SAPISID1PHASH '+timestamp+'_'+sha1(timestamp+' '+values['__Secure-1PAPISID']+' https://music.youtube.com'));
+  if (values['__Secure-3PAPISID']) parts.push('SAPISID3PHASH '+timestamp+'_'+sha1(timestamp+' '+values['__Secure-3PAPISID']+' https://music.youtube.com'));
+  if (!parts.length) throw Error('AUTHENTICATION_COOKIE_MISSING');
+  return parts.join(' ');
 }
 
 export function sha1(value) {

@@ -245,5 +245,17 @@ settings.audioEnabled = false;
 const requestCount = requests.length;
 assert.equal((await providers.audio({identity:{canonicalId:'abcdefghijk'}})).error.code,'AUDIO_DISABLED');
 assert.equal(requests.length,requestCount);
+settings.audioEnabled = true;
+
+// Cross-provider matching with (feat. ...), (Official Audio), and multi-artist credits
+const crossRes = await providers.audio({
+  identity: {canonicalId: 'foreign:track1'},
+  quality: {preset: 'AUTO'},
+  configuration: {track: {title: 'Fixture track (feat. Guest) (Official Audio)', artist: 'Fixture Artist, Second Artist', durationMillis: 241000}},
+});
+assert.equal(crossRes.stream.codec, 'mp4a.40.2');
+assert.ok(requests.some(r => r.url.includes('/search') && r.body?.includes('EgWKAQIIAWoKEAMQBBAJEAoQBQ')));
+assert.equal(requests.filter(request => request.url.endsWith('/sw.js_data')).length, 1);
+
 globalThis.plugin.dispose();
 console.log('YouTube Music JS production callbacks, paginated Home and library, recommendations, locale, catalog, identity, direct audio, quality and supported/unsupported signature fixtures passed.');

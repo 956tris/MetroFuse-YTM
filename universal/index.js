@@ -10,6 +10,10 @@ import {loginRequest,loginUi,validateCookie,authorization} from './modules/accou
 
 const PLAYER_CACHE_TTL_MS = 20 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+const PO_TOKEN_CACHE_TTL_MS = 15 * 60 * 1000;
+const PO_TOKEN_TIMEOUT_MS = 2500;
+const SONGS_SEARCH_PARAMS = 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D';
 
 function createTtlCache(ttlMs, maxEntries) {
   const map = new Map();
@@ -30,6 +34,7 @@ function createTtlCache(ttlMs, maxEntries) {
       map.set(key, {value, expires: Date.now() + ttlMs});
       while (map.size > maxEntries) map.delete(map.keys().next().value);
     },
+    delete(key) { map.delete(key); },
     clear() { map.clear(); }
   };
 }
@@ -48,9 +53,14 @@ let lastWorkingGuestProfile = 0;
 const players = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
 const videoPlayers = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
 const searchCache = createTtlCache(SEARCH_CACHE_TTL_MS, 100);
+const catalogCache = createTtlCache(CATALOG_CACHE_TTL_MS, 64);
+const poTokenCache = createTtlCache(PO_TOKEN_CACHE_TTL_MS, 64);
 const inflightPlayers = new Map();
 const inflightVideoPlayers = new Map();
 const inflightSearches = new Map();
+const inflightCatalog = new Map();
+const inflightPoTokens = new Map();
+const inflightCrossMatches = new Map();
 const counterpartCache = new Map();
 const crossMatchCache = new Map();
 
@@ -100,10 +110,14 @@ async function bootstrap() {
   return bootstrapPromise;
 }
 
-async function guestVisitorData() {
-  if (wwwVisitorData && wwwVisitorDataExpires > Date.now()) return wwwVisitorData;
+async function guestVisitorData(forceWww = false) {
+  if (!forceWww && wwwVisitorData && wwwVisitorDataExpires > Date.now()) return wwwVisitorData;
+  if (!forceWww) {
+    const config = await bootstrap().catch(() => null);
+    return config?.visitorData ?? null;
+  }
   try {
-    const res = await host.http({url:'https://www.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:8000});
+    const res = await host.http({url:'https://www.youtube.com/sw.js_data',maxBytes:2097152,timeoutMs:5000});
     if (res.status === 200) {
       const vd = extractVisitorData(res.body);
       if (vd) {
@@ -119,6 +133,8 @@ async function guestVisitorData() {
   return config?.visitorData ?? null;
 }
 
+const RETRYABLE_METHODS = new Set(['search', 'browse', 'next', 'player']);
+
 async function api(method, fields, profile = null, sessionCookie = cookie, locale = null) {
   const config = await bootstrap(), context = JSON.parse(JSON.stringify(config.context));
   if (profile) {
@@ -128,31 +144,62 @@ async function api(method, fields, profile = null, sessionCookie = cookie, local
   const language = locale?.language ?? await host.settings.get('contentLanguage'), country = locale?.country ?? await host.settings.get('contentCountry');
   if (language) context.client.hl = language;
   if (country) context.client.gl = country;
-  const response = await host.http({url:'https://music.youtube.com/youtubei/v1/'+method+'?prettyPrint=false',
-    method:'POST',headers:{'Content-Type':'application/json','X-Goog-Api-Format-Version':'1','X-YouTube-Client-Name':profile?.clientId ?? '67',
-      'X-YouTube-Client-Version':context.client.clientVersion,Origin:'https://music.youtube.com','X-Origin':'https://music.youtube.com',Referer:'https://music.youtube.com/',
-      ...(profile?.userAgent && {'User-Agent':profile.userAgent}),
-      ...(sessionCookie && !profile && {Cookie:sessionCookie,Authorization:authorization(sessionCookie),'X-Goog-AuthUser':'0'})},
-    body:JSON.stringify({context,...fields}),maxBytes:2097152,timeoutMs:8000});
-  if (response.status !== 200) throw Error('YouTube Music '+method+' HTTP '+response.status);
-  return JSON.parse(response.body);
+  const maxAttempts = RETRYABLE_METHODS.has(method) ? 2 : 1;
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await host.http({url:'https://music.youtube.com/youtubei/v1/'+method+'?prettyPrint=false',
+        method:'POST',headers:{'Content-Type':'application/json','X-Goog-Api-Format-Version':'1','X-YouTube-Client-Name':profile?.clientId ?? '67',
+          'X-YouTube-Client-Version':context.client.clientVersion,Origin:'https://music.youtube.com','X-Origin':'https://music.youtube.com',Referer:'https://music.youtube.com/',
+          ...(profile?.userAgent && {'User-Agent':profile.userAgent}),
+          ...(sessionCookie && !profile && {Cookie:sessionCookie,Authorization:authorization(sessionCookie),'X-Goog-AuthUser':'0'})},
+        body:JSON.stringify({context,...fields}),maxBytes:2097152,timeoutMs:8000});
+      if (response.status === 200) return JSON.parse(response.body);
+      lastError = Error('YouTube Music '+method+' HTTP '+response.status);
+      if (attempt + 1 < maxAttempts && (response.status === 429 || response.status >= 500)) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        continue;
+      }
+      throw lastError;
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < maxAttempts && !String(error?.message ?? '').startsWith('YouTube Music '+method+' HTTP ')) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
 }
 
 const BOTGUARD_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 
 async function mintPoTokens(videoIdValue, visitorDataValue) {
   if (typeof host?.call !== 'function') return null;
-  try {
-    const res = await host.call('attestation.botguard/v1', {
-      requestKey: BOTGUARD_REQUEST_KEY,
-      contentBinding: videoIdValue,
-      sessionBinding: visitorDataValue || undefined,
-    });
-    if (res && (res.poToken || res.sessionPoToken)) return res;
-  } catch {
-    // Host does not support BotGuard attestation
-  }
-  return null;
+  const key = String(videoIdValue ?? '') + '|' + String(visitorDataValue ?? '');
+  const cached = poTokenCache.get(key);
+  if (cached !== undefined) return cached;
+  return dedupe(inflightPoTokens, key, async () => {
+    try {
+      let timer;
+      const res = await Promise.race([
+        host.call('attestation.botguard/v1', {
+          requestKey: BOTGUARD_REQUEST_KEY,
+          contentBinding: videoIdValue,
+          sessionBinding: visitorDataValue || undefined,
+        }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), PO_TOKEN_TIMEOUT_MS); }),
+      ]).finally(() => clearTimeout(timer));
+      if (res && (res.poToken || res.sessionPoToken)) {
+        poTokenCache.set(key, res);
+        return res;
+      }
+    } catch {
+      // Host does not support BotGuard attestation
+    }
+    return null;
+  });
 }
 
 function appendPoToken(url, poToken) {
@@ -160,12 +207,12 @@ function appendPoToken(url, poToken) {
   return url + (url.includes('?') ? '&' : '?') + 'pot=' + encodeURIComponent(poToken);
 }
 
-async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
+async function fetchGuestPlayer(id, requireVideo = false, attestation = undefined) {
   const config = await bootstrap();
   const language = (await host.settings.get('contentLanguage')) || config.context.client.hl || 'en';
   const country = (await host.settings.get('contentCountry')) || config.context.client.gl || 'US';
-  let vd = await guestVisitorData();
-  const att = attestation ?? (await mintPoTokens(id, vd));
+  let vd = await guestVisitorData(false);
+  const att = attestation !== undefined ? attestation : (await mintPoTokens(id, vd));
   const sessionPot = att?.sessionPoToken || att?.poToken || null;
   let lastValue = null;
 
@@ -174,6 +221,7 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
     : GUEST_PLAYER_PROFILES;
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    let terminalCount = 0;
     for (let i = 0; i < orderedProfiles.length; i++) {
       const profile = orderedProfiles[i];
       try {
@@ -197,7 +245,7 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
           },
           body: JSON.stringify(reqBody),
           maxBytes: 2097152,
-          timeoutMs: 8000,
+          timeoutMs: 4500,
         });
         if (response.status !== 200) continue;
         const parsed = JSON.parse(response.body);
@@ -208,15 +256,21 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = null) {
           lastWorkingGuestProfile = GUEST_PLAYER_PROFILES.indexOf(profile);
           return parsed;
         }
+        const status = parsed.playabilityStatus?.status;
+        if (status === 'ERROR' || status === 'UNPLAYABLE' || status === 'LOGIN_REQUIRED') {
+          terminalCount++;
+        }
       } catch {
         // Try next profile
       }
     }
-    if (attempt === 0) {
+    if (attempt === 0 && terminalCount < orderedProfiles.length) {
       // Rotate visitorData once and retry in case the previous edge egress IP or token was rate-limited
       wwwVisitorData = null;
       wwwVisitorDataExpires = 0;
-      vd = await guestVisitorData();
+      vd = await guestVisitorData(true);
+    } else {
+      break;
     }
   }
   return lastValue;
@@ -228,21 +282,31 @@ async function player(id, {requireVideo = false, attestation = null} = {}) {
   const existing = cache.get(id);
   if (existing !== undefined) return existing;
   return dedupe(inflight, id, async () => {
-    const fields = {
-      videoId:id,
-      contentCheckOk:true,
-      racyCheckOk:true,
-      ...(attestation?.sessionPoToken ? {serviceIntegrityDimensions:{poToken:attestation.sessionPoToken}} : {}),
-    };
-    let value = await api('player',fields);
-    const hasAudioFormats = value.playabilityStatus?.status === 'OK' &&
-      value.streamingData?.adaptiveFormats?.some(format => /^audio\//.test(format.mimeType ?? ''));
-    const ready = requireVideo
-      ? Boolean(selectVideo(value, {maxHeight:2160}))
-      : (hasDirectPlayableAudio(value) || (hasAudioFormats && value.streamingData.adaptiveFormats.some(f => !f.url && (f.signatureCipher || f.cipher))));
-    if (!ready) {
+    let value = null;
+    if (!cookie) {
       const guest = await fetchGuestPlayer(id, requireVideo, attestation);
-      if (guest) value = guest;
+      if (guest) {
+        const guestOk = requireVideo ? Boolean(selectVideo(guest, {maxHeight:2160})) : hasDirectPlayableAudio(guest);
+        if (guestOk) value = guest;
+      }
+    }
+    if (!value) {
+      const fields = {
+        videoId:id,
+        contentCheckOk:true,
+        racyCheckOk:true,
+        ...(attestation?.sessionPoToken ? {serviceIntegrityDimensions:{poToken:attestation.sessionPoToken}} : {}),
+      };
+      value = await api('player',fields);
+      const ready = requireVideo
+        ? Boolean(selectVideo(value, {maxHeight:2160}))
+        : hasDirectPlayableAudio(value);
+      if (!ready && cookie) {
+        const guest = await fetchGuestPlayer(id, requireVideo, attestation);
+        if (guest && (requireVideo ? Boolean(selectVideo(guest, {maxHeight:2160})) : hasDirectPlayableAudio(guest))) {
+          value = guest;
+        }
+      }
     }
     if (value.videoDetails?.videoId && value.videoDetails.videoId !== id) throw Error('PLAYER_ID_MISMATCH');
     const cacheable = requireVideo ? Boolean(selectVideo(value, {maxHeight:2160})) : hasDirectPlayableAudio(value);
@@ -272,6 +336,17 @@ async function decipherPlan(value) {
 
 async function browse(id, type) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,240}$/.test(id)) return null;
+  if (type === 'album' || type === 'artist') {
+    const cKey = (cookie ? 'auth:' : 'guest:') + type + ':' + id;
+    const cached = catalogCache.get(cKey);
+    if (cached !== undefined) return cached;
+    return dedupe(inflightCatalog, cKey, async () => {
+      const session = cookie;
+      const result = page(await api('browse', {browseId: id}, null, session), id, type);
+      if (result && cookie === session) catalogCache.set(cKey, result);
+      return result;
+    });
+  }
   const browseId = type === 'playlist' && !id.startsWith('VL') ? 'VL'+id : id;
   const session=cookie, first=await api('browse',{browseId},null,session);
   if (type !== 'playlist') return page(first,id,type);
@@ -331,6 +406,9 @@ async function resolveMusicVideoId(track) {
 }
 
 const YTM_VERSION_TAG_RE = /\b(remix|live|acoustic|instrumental|karaoke|sped up|slowed|nightcore|cover)\b/g;
+const YTM_NOISE_RE = /(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+music)?\s+(?:audio|video)|lyric(?:s)?(?:\s+video)?|visuali[sz]er|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|from\s+["“'].+["”'])\s*$/i;
+const YTM_FEAT_RE = /\b(?:feat\.?|ft\.?|featuring|prod\.?)\s+.*$/i;
+const YTM_ARTIST_SPLIT_RE = /\s*(?:,|;|\/|&|\+|×|\s+x\s+|\s+and\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+)\s*/i;
 
 function normalizeMatchText(value) {
   return String(value ?? '')
@@ -339,6 +417,22 @@ function normalizeMatchText(value) {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
+}
+
+function cleanMatchTitle(value) {
+  return String(value ?? '')
+    .replace(/\(([^)]*)\)|\[([^]]*)]|（([^）]*)）|【([^】]*)】/g, (full, a, b, c, d) => {
+      const inner = a || b || c || d || '';
+      return (YTM_NOISE_RE.test(' ' + inner) || YTM_FEAT_RE.test(inner) || /^from\s+/i.test(inner.trim())) ? ' ' : full;
+    })
+    .replace(YTM_NOISE_RE, ' ')
+    .replace(YTM_FEAT_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitArtistCredits(raw) {
+  return String(raw ?? '').split(YTM_ARTIST_SPLIT_RE).map(normalizeMatchText).filter(Boolean);
 }
 
 function extractMatchVersionTags(value) {
@@ -352,34 +446,53 @@ function extractMatchVersionTags(value) {
   return tags;
 }
 
+function bigramDice(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const counts = new Map();
+  for (let i = 0; i < a.length - 1; i++) {
+    const g = a.slice(i, i + 2);
+    counts.set(g, (counts.get(g) ?? 0) + 1);
+  }
+  let overlap = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const g = b.slice(i, i + 2);
+    const c = counts.get(g) ?? 0;
+    if (c > 0) { overlap++; counts.set(g, c - 1); }
+  }
+  return (2 * overlap) / ((a.length - 1) + (b.length - 1));
+}
+
 function scoreCrossMatch(wantedTitle, wantedArtist, wantedDurMs, candidate) {
-  const wt = normalizeMatchText(wantedTitle);
-  const ct = normalizeMatchText(candidate?.title);
+  const wt = normalizeMatchText(cleanMatchTitle(wantedTitle));
+  const ct = normalizeMatchText(cleanMatchTitle(candidate?.title));
   if (!wt || !ct) return 0;
 
   let score = 0;
   if (wt === ct) score += 60;
-  else if ((` ${ct} `).includes(` ${wt} `) || (` ${wt} `).includes(` ${ct} `)) score += 40;
+  else if ((` ${ct} `).includes(` ${wt} `) || (` ${wt} `).includes(` ${ct} `)) score += 45;
   else {
     const wTokens = wt.split(' ').filter(Boolean);
     const cSet = new Set(ct.split(' ').filter(Boolean));
     const shared = wTokens.filter(t => cSet.has(t)).length;
-    const ratio = wTokens.length ? shared / Math.max(wTokens.length, cSet.size) : 0;
-    if (ratio < 0.6) return 0;
-    score += Math.round(45 * ratio);
+    const tokenRatio = wTokens.length ? shared / Math.max(wTokens.length, cSet.size) : 0;
+    const dice = bigramDice(wt, ct);
+    const sim = Math.max(tokenRatio, dice);
+    if (sim < 0.6) return 0;
+    score += Math.round(48 * sim);
   }
 
-  const wa = normalizeMatchText(wantedArtist);
-  const ca = normalizeMatchText(candidate?.artist);
-  if (wa && ca) {
+  const wCredits = splitArtistCredits(wantedArtist);
+  const cCredits = splitArtistCredits(candidate?.artist);
+  if (wCredits.length && cCredits.length) {
+    const wa = normalizeMatchText(wantedArtist);
+    const ca = normalizeMatchText(candidate?.artist);
     if (wa === ca) score += 40;
-    else if ((` ${ca} `).includes(` ${wa} `) || (` ${wa} `).includes(` ${ca} `)) score += 28;
+    else if (wCredits.some(w => cCredits.some(c => c === w || c.includes(w) || w.includes(c)))) score += 32;
     else {
-      const wToks = wa.split(' ').filter(Boolean);
-      const cSet = new Set(ca.split(' ').filter(Boolean));
-      const shared = wToks.filter(t => cSet.has(t)).length;
-      const ratio = wToks.length ? shared / Math.max(wToks.length, cSet.size) : 0;
-      if (ratio >= 0.5) score += Math.round(25 * ratio);
+      const dice = bigramDice(wCredits[0], cCredits[0]);
+      if (dice >= 0.65) score += Math.round(28 * dice);
     }
   }
 
@@ -393,9 +506,10 @@ function scoreCrossMatch(wantedTitle, wantedArtist, wantedDurMs, candidate) {
   const cDurMs = rawCDur > 0 && rawCDur < 10000 ? rawCDur * 1000 : rawCDur;
   if (wantedDurMs > 0 && cDurMs > 0) {
     const diff = Math.abs(wantedDurMs - cDurMs);
-    if (diff > 15000) return 0;
+    if (diff > 25000 && diff / wantedDurMs > 0.2) return 0;
     if (diff <= 3000) score += 15;
-    else if (diff <= 7000) score += 8;
+    else if (diff <= 7000) score += 10;
+    else if (diff <= 15000) score += 5;
   }
 
   return score;
@@ -413,32 +527,48 @@ async function resolveCrossProviderVideoId(request) {
   const durationMs = rawDur > 0 && rawDur < 10000 ? rawDur * 1000 : rawDur;
   if (!title) return null;
 
-  const key = `${normalizeMatchText(title)}|${normalizeMatchText(artist)}|${Math.round(durationMs / 1000)}`;
+  const cleanTitle = cleanMatchTitle(title) || title;
+  const primaryArtist = String(artist).split(YTM_ARTIST_SPLIT_RE)[0]?.trim() ?? '';
+  const key = `${normalizeMatchText(cleanTitle)}|${normalizeMatchText(primaryArtist || artist)}|${Math.round(durationMs / 1000)}`;
   const cached = crossMatchCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.value;
 
-  let matched = null;
-  try {
-    const q = [title, artist].filter(Boolean).join(' ').trim();
-    const res = await searchWithFallback(q, 10);
-    let bestScore = 59;
-    for (const candidate of res?.tracks ?? []) {
-      const score = scoreCrossMatch(title, artist, durationMs, candidate);
-      if (score > bestScore) {
-        const cid = trackVideoId(candidate);
-        if (cid) {
-          bestScore = score;
-          matched = cid;
+  return dedupe(inflightCrossMatches, key, async () => {
+    const queries = [...new Set([
+      [cleanTitle, primaryArtist].filter(Boolean).join(' ').trim(),
+      [title, artist].filter(Boolean).join(' ').trim(),
+    ].filter(Boolean))];
+    let matched = null;
+    for (const q of queries) {
+      let candidates = [];
+      try {
+        const songRes = search(await api('search', {query: q, params: SONGS_SEARCH_PARAMS}), 10);
+        candidates = songRes?.tracks ?? [];
+      } catch {}
+      if (!candidates.length) {
+        try {
+          const fallbackRes = await searchWithFallback(q, 10);
+          candidates = fallbackRes?.tracks ?? [];
+        } catch {}
+      }
+      let bestScore = 59;
+      for (const candidate of candidates) {
+        const score = scoreCrossMatch(title, artist, durationMs, candidate);
+        if (score > bestScore) {
+          const cid = trackVideoId(candidate);
+          if (cid) {
+            bestScore = score;
+            matched = cid;
+          }
         }
       }
+      if (matched) break;
     }
-  } catch {
-    return null;
-  }
 
-  crossMatchCache.set(key, {value: matched, expires: Date.now() + (matched ? 20 * 60 * 1000 : 60 * 1000)});
-  while (crossMatchCache.size > 200) crossMatchCache.delete(crossMatchCache.keys().next().value);
-  return matched;
+    crossMatchCache.set(key, {value: matched, expires: Date.now() + (matched ? 20 * 60 * 1000 : 60 * 1000)});
+    while (crossMatchCache.size > 200) crossMatchCache.delete(crossMatchCache.keys().next().value);
+    return matched;
+  });
 }
 
 const LIBRARY_CATEGORIES=['FEmusic_liked_videos','FEmusic_liked_albums','FEmusic_library_corpus_artists','FEmusic_liked_playlists'];
@@ -542,9 +672,13 @@ globalThis.plugin = {
         players.clear();
         videoPlayers.clear();
         searchCache.clear();
+        catalogCache.clear();
+        poTokenCache.clear();
         inflightPlayers.clear();
         inflightVideoPlayers.clear();
         inflightSearches.clear();
+        inflightCatalog.clear();
+        inflightPoTokens.clear();
         const state = {loggedIn:true,accountName:name};
         host.loginState(state);
         return state;
@@ -554,9 +688,13 @@ globalThis.plugin = {
         players.clear();
         videoPlayers.clear();
         searchCache.clear();
+        catalogCache.clear();
+        poTokenCache.clear();
         inflightPlayers.clear();
         inflightVideoPlayers.clear();
         inflightSearches.clear();
+        inflightCatalog.clear();
+        inflightPoTokens.clear();
         host.loginState({loggedIn:false});
       }
     });
@@ -625,8 +763,14 @@ globalThis.plugin = {
       if (request.quality?.lossless) return {error:{code:'LOSSLESS_UNAVAILABLE'}};
       const cachedPlayer = players.get(id);
       const att = cachedPlayer !== undefined ? null : await mintPoTokens(id, wwwVisitorData);
-      const value = cachedPlayer !== undefined ? cachedPlayer : await player(id, {attestation:att});
+      let value = cachedPlayer !== undefined ? cachedPlayer : await player(id, {attestation:att});
       let result = selectAudio(value,request.quality);
+      if (cachedPlayer !== undefined && result.error?.code === 'STREAM_EXPIRED') {
+        players.delete(id);
+        const freshAtt = await mintPoTokens(id, wwwVisitorData);
+        value = await player(id, {attestation:freshAtt});
+        result = selectAudio(value,request.quality);
+      }
       if (result.error?.code === 'SIGNATURE_TRANSFORM_UNAVAILABLE') {
         result = selectAudio(value,request.quality,await decipherPlan(value));
       }
@@ -705,9 +849,14 @@ globalThis.plugin = {
     players.clear();
     videoPlayers.clear();
     searchCache.clear();
+    catalogCache.clear();
+    poTokenCache.clear();
     inflightPlayers.clear();
     inflightVideoPlayers.clear();
     inflightSearches.clear();
+    inflightCatalog.clear();
+    inflightPoTokens.clear();
+    inflightCrossMatches.clear();
     counterpartCache.clear();
     crossMatchCache.clear();
     bootstrapPromise = null;

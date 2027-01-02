@@ -524,7 +524,7 @@ function cleanMatchTitle(value) {
 }
 
 function splitArtistCredits(raw) {
-  return String(raw ?? '').split(YTM_ARTIST_SPLIT_RE).map(normalizeMatchText).filter(Boolean);
+  return String(raw ?? '').replace(/\s*-\s*Topic\s*$/i, '').split(YTM_ARTIST_SPLIT_RE).map(normalizeMatchText).filter(Boolean);
 }
 
 function extractMatchVersionTags(value) {
@@ -578,8 +578,8 @@ function scoreCrossMatch(wantedTitle, wantedArtist, wantedDurMs, candidate) {
   const wCredits = splitArtistCredits(wantedArtist);
   const cCredits = splitArtistCredits(candidate?.artist);
   if (wCredits.length && cCredits.length) {
-    const wa = normalizeMatchText(wantedArtist);
-    const ca = normalizeMatchText(candidate?.artist);
+    const wa = normalizeMatchText(String(wantedArtist ?? '').replace(/\s*-\s*Topic\s*$/i, ''));
+    const ca = normalizeMatchText(String(candidate?.artist ?? '').replace(/\s*-\s*Topic\s*$/i, ''));
     if (wa === ca) score += 40;
     else if (wCredits.some(w => cCredits.some(c => c === w || c.includes(w) || w.includes(c)))) score += 32;
     else {
@@ -613,14 +613,15 @@ async function resolveCrossProviderVideoId(request) {
     try { loaded = await host.track(request?.identity); } catch { loaded = null; }
   }
   const meta = request?.configuration?.track ?? request?.track ?? loaded ?? request?.configuration;
-  const title = String(meta?.title ?? '').trim();
-  const artist = String(meta?.artist ?? '').trim();
-  const rawDur = Number(meta?.durationMillis ?? meta?.durationMs ?? meta?.duration ?? 0) || 0;
+  const ids = request?.identity?.identifiers ?? {};
+  const title = String(meta?.title ?? ids.title ?? '').trim();
+  const artist = String(meta?.artist ?? ids.artist ?? '').trim();
+  const rawDur = Number(meta?.durationMillis ?? meta?.durationMs ?? meta?.duration ?? ids.durationMillis ?? ids.durationMs ?? 0) || 0;
   const durationMs = rawDur > 0 && rawDur < 10000 ? rawDur * 1000 : rawDur;
   if (!title) return null;
 
   const cleanTitle = cleanMatchTitle(title) || title;
-  const primaryArtist = String(artist).split(YTM_ARTIST_SPLIT_RE)[0]?.trim() ?? '';
+  const primaryArtist = String(artist).replace(/\s*-\s*Topic\s*$/i, '').split(YTM_ARTIST_SPLIT_RE)[0]?.trim() ?? '';
   const key = `${normalizeMatchText(cleanTitle)}|${normalizeMatchText(primaryArtist || artist)}|${Math.round(durationMs / 1000)}`;
   const cached = crossMatchCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.value;
@@ -643,10 +644,15 @@ async function resolveCrossProviderVideoId(request) {
           candidates = fallbackRes?.tracks ?? [];
         } catch {}
       }
-      let bestScore = 59;
+      let bestScore = -1;
       for (const candidate of candidates) {
         const score = scoreCrossMatch(title, artist, durationMs, candidate);
-        if (score > bestScore) {
+        if (score <= 0) continue;
+        const rawCDur = Number(candidate?.duration ?? candidate?.durationMs ?? 0) || 0;
+        const cDurMs = rawCDur > 0 && rawCDur < 10000 ? rawCDur * 1000 : rawCDur;
+        const tightDur = durationMs > 0 && cDurMs > 0 && Math.abs(durationMs - cDurMs) <= 5000;
+        const threshold = tightDur ? 50 : 55;
+        if (score >= threshold && score > bestScore) {
           const cid = trackVideoId(candidate);
           if (cid) {
             bestScore = score;
@@ -657,7 +663,7 @@ async function resolveCrossProviderVideoId(request) {
       if (matched) break;
     }
 
-    crossMatchCache.set(key, {value: matched, expires: Date.now() + (matched ? 20 * 60 * 1000 : 60 * 1000)});
+    crossMatchCache.set(key, {value: matched, expires: Date.now() + (matched ? 20 * 60 * 1000 : 15 * 1000)});
     while (crossMatchCache.size > 200) crossMatchCache.delete(crossMatchCache.keys().next().value);
     return matched;
   });

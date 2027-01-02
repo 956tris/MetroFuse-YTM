@@ -193,7 +193,9 @@ class YouTubeMusicPlugin :
         context.registerSearchProvider(catalog)
         context.registerCatalogProvider(catalog)
         context.registerMetadataSource(catalog)
-        context.registerAudioSource(GuestAudio(extractor, context.settings))
+        context.registerAudioSource(
+            GuestAudio(extractor, context.settings) { query -> catalog.resolveCrossProviderVideoId(query) },
+        )
         val canvas = YouTubeCanvas(tube, musicClient, extractor)
         canvasResolver = canvas
         val canvasService =
@@ -372,18 +374,139 @@ internal class GuestCatalog(
             }
         return fields.takeIf { it.isNotEmpty() }?.let { MetadataContribution(request.identity, it, confidence = 1.0) }
     }
+
+    suspend fun resolveCrossProviderVideoId(query: AudioQuery): String? {
+        val trackObj = query.configuration["track"] as? JsonObject
+        val title =
+            (trackObj?.get("title") as? JsonPrimitive)?.contentOrNull?.trim()
+                ?: query.identity.identifiers["title"]?.trim()
+                ?: return null
+        if (title.isEmpty()) return null
+        val artist =
+            ((trackObj?.get("artist") as? JsonPrimitive)?.contentOrNull
+                ?: query.identity.identifiers["artist"]
+                ?: "").replace(TOPIC_SUFFIX_RE, "").trim()
+        val rawDur =
+            (trackObj?.get("durationMillis") as? JsonPrimitive)?.longOrNull
+                ?: (trackObj?.get("durationMs") as? JsonPrimitive)?.longOrNull
+                ?: (trackObj?.get("duration") as? JsonPrimitive)?.longOrNull
+                ?: 0L
+        val wantedDurMs = if (rawDur in 1..9_999L) rawDur * 1000L else rawDur
+        val cleanTitle = cleanCrossTitle(title).ifBlank { title }
+        val primaryArtist = artist.split(ARTIST_SPLIT_RE).firstOrNull()?.trim().orEmpty()
+        val queries =
+            listOf(
+                listOf(cleanTitle, primaryArtist).filter { it.isNotBlank() }.joinToString(" "),
+                listOf(title, artist).filter { it.isNotBlank() }.joinToString(" "),
+            ).filter { it.isNotBlank() }.distinct()
+        for (q in queries) {
+            val candidates = runCatching { search(SearchRequest(q, limit = 10)).tracks }.getOrDefault(emptyList())
+            var bestId: String? = null
+            var bestScore = -1
+            for (cand in candidates) {
+                val candId = cand.id.takeIf(VIDEO_ID::matches) ?: continue
+                val score = scoreCrossCandidate(title, artist, wantedDurMs, cand.title, cand.artist, cand.durationMillis ?: 0L)
+                if (score <= 0) continue
+                val candDur = cand.durationMillis ?: 0L
+                val tightDur = wantedDurMs > 0L && candDur > 0L && kotlin.math.abs(wantedDurMs - candDur) <= 5_000L
+                val threshold = if (tightDur) 50 else 55
+                if (score >= threshold && score > bestScore) {
+                    bestScore = score
+                    bestId = candId
+                }
+            }
+            if (bestId != null) return bestId
+        }
+        return null
+    }
+
+    private fun normCross(value: String): String =
+        java.text.Normalizer
+            .normalize(value.replace("ß", "ss"), java.text.Normalizer.Form.NFKD)
+            .replace(DIACRITICS_RE, "")
+            .lowercase()
+            .replace(NON_ALNUM_RE, " ")
+            .trim()
+
+    private fun cleanCrossTitle(value: String): String =
+        value
+            .replace(PAREN_NOISE_RE) { m ->
+                val inner = m.groupValues.drop(1).firstOrNull { it.isNotBlank() }.orEmpty().trim()
+                if (EDITION_NOISE_RE.matches(inner) || FEAT_RE.containsMatchIn(inner) || inner.startsWith("from ", true)) " " else m.value
+            }.replace(TRAILING_NOISE_RE, " ")
+            .replace(FEAT_RE, " ")
+            .replace(MULTI_SPACE_RE, " ")
+            .trim()
+
+    private fun scoreCrossCandidate(
+        wantedTitle: String,
+        wantedArtist: String,
+        wantedDurMs: Long,
+        candTitle: String,
+        candArtist: String,
+        candDurMs: Long,
+    ): Int {
+        val wt = normCross(cleanCrossTitle(wantedTitle))
+        val ct = normCross(cleanCrossTitle(candTitle))
+        if (wt.isEmpty() || ct.isEmpty()) return 0
+        val wTags = VERSION_TAG_RE.findAll(normCross(wantedTitle)).map { it.groupValues[1] }.toSet()
+        val cTags = VERSION_TAG_RE.findAll(normCross(candTitle)).map { it.groupValues[1] }.toSet()
+        if (wTags != cTags) return 0
+        var score =
+            when {
+                wt == ct -> 60
+                " $ct ".contains(" $wt ") || " $wt ".contains(" $ct ") -> 45
+                else -> {
+                    val wTok = wt.split(' ').filter { it.isNotEmpty() }.toSet()
+                    val cTok = ct.split(' ').filter { it.isNotEmpty() }.toSet()
+                    val denom = maxOf(wTok.size, cTok.size).coerceAtLeast(1)
+                    val sim = wTok.intersect(cTok).size.toDouble() / denom
+                    if (sim < 0.6) return 0
+                    (48 * sim).toInt()
+                }
+            }
+        val cleanCandArtist = candArtist.replace(TOPIC_SUFFIX_RE, "").trim()
+        val wCredits = wantedArtist.split(ARTIST_SPLIT_RE).map(::normCross).filter { it.isNotEmpty() }
+        val cCredits = cleanCandArtist.split(ARTIST_SPLIT_RE).map(::normCross).filter { it.isNotEmpty() }
+        if (wCredits.isNotEmpty() && cCredits.isNotEmpty()) {
+            val wa = normCross(wantedArtist)
+            val ca = normCross(cleanCandArtist)
+            if (wa == ca) {
+                score += 40
+            } else if (wCredits.any { w -> cCredits.any { c -> c == w || c.contains(w) || w.contains(c) } }) {
+                score += 32
+            }
+        }
+        val normCandDur = if (candDurMs in 1..9_999L) candDurMs * 1000L else candDurMs
+        if (wantedDurMs > 0L && normCandDur > 0L) {
+            val diff = kotlin.math.abs(wantedDurMs - normCandDur)
+            if (diff > 25_000L && diff.toDouble() / wantedDurMs > 0.2) return 0
+            score +=
+                when {
+                    diff <= 3_000L -> 15
+                    diff <= 7_000L -> 10
+                    diff <= 15_000L -> 5
+                    else -> 0
+                }
+        }
+        return score
+    }
 }
 
 internal class GuestAudio(
     private val extractor: StreamExtractor,
     private val settings: PluginSettings,
+    private val crossMatch: (suspend (AudioQuery) -> String?)? = null,
 ) : AudioSource {
     override val id = "youtube-music.audio"
     override val capabilities =
         AudioCapabilities(setOf(StreamTransport.DIRECT, StreamTransport.RANGE_HTTP, StreamTransport.HLS, StreamTransport.SABR_UMP))
 
     override suspend fun resolve(request: AudioQuery): AudioResult {
-        val id = videoId(request.identity) ?: return AudioResult(error = ProviderError("IDENTITY_REQUIRED"))
+        val id =
+            videoId(request.identity)
+                ?: crossMatch?.invoke(request)
+                ?: return AudioResult(error = ProviderError("IDENTITY_REQUIRED"))
         if ((settings.values.value["audioEnabled"] as? JsonPrimitive)?.booleanOrNull == false) {
             return AudioResult(error = ProviderError("AUDIO_DISABLED"))
         }
@@ -451,3 +574,13 @@ internal fun videoId(identity: TrackIdentity): String? {
 
 internal const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 private val BROWSE_ID = Regex("[A-Za-z0-9_-]{1,240}")
+private val TOPIC_SUFFIX_RE = Regex("\\s*-\\s*Topic\\s*$", RegexOption.IGNORE_CASE)
+private val ARTIST_SPLIT_RE = Regex("\\s*(?:,|;|/|&|\\+|×|\\s+x\\s+|\\s+and\\s+|\\s+feat\\.?\\s+|\\s+ft\\.?\\s+|\\s+featuring\\s+)\\s*", RegexOption.IGNORE_CASE)
+private val DIACRITICS_RE = Regex("[\\u0300-\\u036f]")
+private val NON_ALNUM_RE = Regex("[^\\p{L}\\p{N}]+")
+private val MULTI_SPACE_RE = Regex("\\s+")
+private val VERSION_TAG_RE = Regex("\\b(remix|live|acoustic|instrumental|karaoke|sped up|slowed|nightcore|cover)\\b")
+private val FEAT_RE = Regex("\\b(?:feat\\.?|ft\\.?|featuring|prod\\.?)\\s+.*$", RegexOption.IGNORE_CASE)
+private val PAREN_NOISE_RE = Regex("\\(([^)]*)\\)|\\[([^]]*)]")
+private val EDITION_NOISE_RE = Regex("^(?:explicit|clean|official(?:\\s+music)?\\s+(?:audio|video)|lyric(?:s)?(?:\\s+video)?|visuali[sz]er|(?:deluxe|expanded|special|anniversary|standard)\\s*(?:edition|version)?|bonus\\s+track|album\\s+version|single\\s+version|remaster(?:ed)?(?:\\s+\\d{4})?|\\d{4}\\s+remaster(?:ed)?)$", RegexOption.IGNORE_CASE)
+private val TRAILING_NOISE_RE = Regex("(?:\\s*[-–—|]\\s*|\\s+)(?:official(?:\\s+music)?\\s+(?:audio|video)|lyric(?:s)?(?:\\s+video)?|visuali[sz]er|remaster(?:ed)?(?:\\s+\\d{4})?)$", RegexOption.IGNORE_CASE)

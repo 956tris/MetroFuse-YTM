@@ -255,6 +255,14 @@ const crossRes = await providers.audio({
 });
 assert.equal(crossRes.stream.codec, 'mp4a.40.2');
 assert.ok(requests.some(r => r.url.includes('/search') && r.body?.includes('EgWKAQIIAWoKEAMQBBAJEAoQBQ')));
+
+// Cross-provider matching with explicit foreign pluginOwner (e.g. Spotify/Audiomack) and "- Topic" artist suffix
+const crossForeign = await providers.audio({
+  identity: {canonicalId: 'spotify:track:12345', identifiers: {pluginOwner: 'metrofuse.spotify'}},
+  quality: {preset: 'AUTO'},
+  configuration: {track: {title: 'Fixture track', artist: 'Fixture Artist - Topic', durationMillis: 240000}},
+});
+assert.equal(crossForeign.stream.codec, 'mp4a.40.2');
 assert.equal(requests.filter(request => request.url.endsWith('/sw.js_data')).length, 1);
 
 globalThis.plugin.dispose();

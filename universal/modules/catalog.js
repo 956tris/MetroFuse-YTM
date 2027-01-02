@@ -49,7 +49,17 @@ function artwork(row) {
 }
 
 function credit(values) {
-  return [...new Set(values.filter(value => kind(endpoint(value).browseEndpoint) === 'artist').map(value => text(value.text)).filter(Boolean))].join(', ');
+  const byBrowse = [...new Set(values.filter(value => kind(endpoint(value).browseEndpoint) === 'artist').map(value => text(value.text)).filter(Boolean))].join(', ');
+  if (byBrowse) return byBrowse;
+  for (const value of values) {
+    const raw = text(value?.text);
+    if (!raw || raw === '•' || raw === '·' || raw === '-' || raw === '–') continue;
+    if (/^(?:song|video|album|single|ep|podcast|episode)$/i.test(raw)) continue;
+    if (/^\d{1,3}:\d{2}(?::\d{2})?$/.test(raw)) continue;
+    if (/\b(?:views?|plays?|listeners?|monthly|subscribers?)\b/i.test(raw)) continue;
+    return raw.replace(/\s*-\s*Topic\s*$/i, '').trim();
+  }
+  return '';
 }
 
 function duration(value) {

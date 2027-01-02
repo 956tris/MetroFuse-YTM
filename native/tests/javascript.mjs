@@ -258,4 +258,120 @@ assert.ok(requests.some(r => r.url.includes('/search') && r.body?.includes('EgWK
 assert.equal(requests.filter(request => request.url.endsWith('/sw.js_data')).length, 1);
 
 globalThis.plugin.dispose();
+
+// Verify hasDirectPlayableAudio rejects expired URLs
+const expiredPlayer = {
+  playabilityStatus: {status: 'OK'},
+  streamingData: {adaptiveFormats: [{itag: 251, mimeType: 'audio/webm; codecs="opus"', url: 'https://fixture.googlevideo.com/videoplayback?expire=1000000000'}]},
+};
+assert.equal(media.hasDirectPlayableAudio(expiredPlayer), false);
+assert.equal(media.hasDirectPlayableAudio(player), true);
+
+// Verify persistent storage snapshots (bootstrap, home, library) and PO token failure backoff
+const persistentStore = new Map();
+let storageBootstrapCalls = 0;
+let storagePoCalls = 0;
+let storageHomeCalls = 0;
+let storageLibraryCalls = 0;
+let storageCookie = null;
+const storageProviders = {};
+const storageHost = {
+  login(cb) { storageProviders.login = cb; },
+  loginState() {},
+  home(cb) { storageProviders.home = cb; },
+  search(id, cb) { storageProviders.search = cb; },
+  catalog(id, cb) { storageProviders.catalog = cb; },
+  audioSource(id, caps, cb) { storageProviders.audio = cb; },
+  metadataSource() {},
+  settings: {async get(key) { return key === 'audioEnabled' ? true : ''; }},
+  storage: {
+    async get(key) { return persistentStore.get(key) ?? null; },
+    async set(key, value) { if (value == null) persistentStore.delete(key); else persistentStore.set(key, structuredClone(value)); },
+    async remove(key) { persistentStore.delete(key); },
+  },
+  async call(name) {
+    if (name === 'attestation.botguard/v1') {
+      storagePoCalls++;
+      throw Error('PO_UNAVAILABLE');
+    }
+    return null;
+  },
+  async http(request) {
+    if (request.url.endsWith('/sw.js_data')) {
+      storageBootstrapCalls++;
+      return {status: 200, headers: {}, body: ")]}'\n" + JSON.stringify([['yt.sw.adr', null, [[tuple]]]])};
+    }
+    const body = JSON.parse(request.body);
+    if (request.url.includes('/account/account_menu')) {
+      return {status: 200, headers: {}, body: JSON.stringify({activeAccountHeaderRenderer: {accountName: {runs: [{text: 'Stored account'}]}}})};
+    }
+    if (body.browseId === 'FEmusic_home') {
+      storageHomeCalls++;
+      return {status: 200, headers: {}, body: JSON.stringify(homeResponse)};
+    }
+    if (body.browseId === 'VLLM') {
+      storageLibraryCalls++;
+      return {status: 200, headers: {}, body: JSON.stringify(libraryResponse)};
+    }
+    if (request.url.includes('/search')) {
+      return {status: 200, headers: {}, body: JSON.stringify(fixture)};
+    }
+    if (request.url.includes('/player')) {
+      return {status: 200, headers: {}, body: JSON.stringify({...player, videoDetails: {...player.videoDetails, videoId: body.videoId}})};
+    }
+    return {status: 200, headers: {}, body: JSON.stringify({contents: {sectionListRenderer: {contents: []}}})};
+  },
+};
+
+await globalThis.plugin.init(storageHost);
+const firstStoredHome = await storageProviders.home({language: 'en', country: 'US'});
+assert.equal(firstStoredHome.shelves[0].items[0].track.id, 'abcdefghijk');
+assert.ok(persistentStore.has('ytm:bootstrap:v1'));
+assert.ok(persistentStore.has('ytm:home:v1:guest:en:US'));
+// Verify PO token failure backs off immediately instead of calling host.call repeatedly
+await storageProviders.audio({identity: {canonicalId: 'abcdefghijk'}, quality: {preset: 'HIGH'}});
+assert.equal(storagePoCalls, 1);
+await storageProviders.audio({identity: {canonicalId: 'lmnopqrstuv'}, quality: {preset: 'HIGH'}});
+assert.equal(storagePoCalls, 1);
+
+// Verify cross-provider diacritic + explicit/clean/edition matching
+const crossDiacritic = await storageProviders.audio({
+  identity: {canonicalId: 'foreign:diacritic'},
+  quality: {preset: 'AUTO'},
+  configuration: {track: {title: 'Fixture track (Deluxe Edition) (Explicit)', artist: 'Fixture Artist', durationMillis: 241000}},
+});
+assert.equal(crossDiacritic.stream.codec, 'mp4a.40.2');
+
+// Sign in and persist library snapshot
+await storageProviders.login.login({values: {cookie: 'SAPISID=fixture'}});
+const lib1 = await storageProviders.catalog.library({likedSongsOnly: true});
+assert.equal(lib1.items.length, 1);
+assert.ok(persistentStore.has('ytm:library:v1:auth:liked'));
+globalThis.plugin.dispose();
+
+// Cold restart uses persisted bootstrap, home, and library snapshots without blocking on HTTP
+storageBootstrapCalls = 0;
+storageHomeCalls = 0;
+storageLibraryCalls = 0;
+await globalThis.plugin.init(storageHost);
+const coldHome = await storageProviders.home({language: 'en', country: 'US'});
+assert.equal(coldHome.shelves[0].items[0].track.id, 'abcdefghijk');
+await new Promise(resolve => setTimeout(resolve, 25));
+assert.equal(storageHomeCalls, 1);
+assert.equal(storageBootstrapCalls, 1);
+
+// Logout clears persisted library snapshots
+await storageProviders.login.logout();
+assert.equal(persistentStore.has('ytm:library:v1:auth:liked'), false);
+globalThis.plugin.dispose();
+
+// Verify selectMusicVideoCandidate handles explicit/clean/deluxe noise words
+assert.equal(
+  catalog.selectMusicVideoCandidate(
+    {title: 'My Song (Explicit)', artist: 'Artist Name', duration: 200000},
+    [{id: 'mv123456789', title: 'My Song (Deluxe Edition) (Official Video)', artist: 'Artist Name', duration: 205000, extras: {musicVideoType: 'MUSIC_VIDEO_TYPE_OMV'}}],
+  ),
+  'mv123456789',
+);
+
 console.log('YouTube Music JS production callbacks, paginated Home and library, recommendations, locale, catalog, identity, direct audio, quality and supported/unsupported signature fixtures passed.');

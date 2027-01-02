@@ -3,7 +3,7 @@ const ITEMS = new Set(['musicResponsiveListItemRenderer','musicTwoRowItemRendere
 const HEADERS = new Set(['musicDetailHeaderRenderer','musicResponsiveHeaderRenderer','musicImmersiveHeaderRenderer','musicVisualHeaderRenderer']);
 const SHELVES = new Set(['musicCarouselShelfRenderer','musicShelfRenderer','musicImmersiveCarouselShelfRenderer','gridRenderer','musicGridShelfRenderer','musicCardShelfRenderer']);
 const SHELF_HEADERS = new Set(['musicCarouselShelfBasicHeaderRenderer','musicCarouselShelfHeaderRenderer','musicImmersiveCarouselShelfBasicHeaderRenderer','musicImmersiveCarouselShelfHeaderRenderer','gridHeaderRenderer','musicGridShelfBasicHeaderRenderer']);
-const NOISE_WORDS = new Set(['feat','ft','featuring','official','video','music','audio','lyric','lyrics','hd','4k']);
+const NOISE_WORDS = new Set(['feat','ft','featuring','official','video','music','audio','lyric','lyrics','hd','4k','explicit','clean','deluxe','expanded','edition','remaster','remastered','visualizer','single','album']);
 
 export function videoId(identity) {
   const identifiers = identity?.identifiers ?? {};

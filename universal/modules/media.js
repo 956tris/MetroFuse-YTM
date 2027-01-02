@@ -112,9 +112,15 @@ function resolveLocator(format, plan) {
 
 export function hasDirectPlayableAudio(player) {
   if (player?.playabilityStatus?.status !== 'OK') return false;
-  return (player.streamingData?.adaptiveFormats ?? []).some(format =>
-    /^audio\//.test(format.mimeType ?? '') && !format.drmFamilies && !format.drmTrackType &&
-    typeof format.url === 'string' && /^https:\/\/[^/?#]+\.googlevideo\.com\//.test(format.url) && !/[?&]n=/.test(format.url));
+  const now = Date.now();
+  return (player.streamingData?.adaptiveFormats ?? []).some(format => {
+    if (!/^audio\//.test(format.mimeType ?? '') || format.drmFamilies || format.drmTrackType) return false;
+    const url = format.url;
+    if (typeof url !== 'string' || !/^https:\/\/[^/?#]+\.googlevideo\.com\//.test(url) || /[?&]n=/.test(url)) return false;
+    const expMatch = /[?&]expire=(\d+)/.exec(url);
+    if (expMatch && Number(expMatch[1]) * 1000 <= now + 20000) return false;
+    return true;
+  });
 }
 
 export function selectAudio(player, quality = {}, plan = null) {

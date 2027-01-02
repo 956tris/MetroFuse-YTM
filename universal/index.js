@@ -12,7 +12,13 @@ const PLAYER_CACHE_TTL_MS = 20 * 60 * 1000;
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const PO_TOKEN_CACHE_TTL_MS = 15 * 60 * 1000;
+const PO_TOKEN_FAILURE_BACKOFF_MS = 2 * 60 * 1000;
 const PO_TOKEN_TIMEOUT_MS = 2500;
+const PERSIST_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_STORAGE_ENTRY_BYTES = 200 * 1024;
+const BOOTSTRAP_STORAGE_KEY = 'ytm:bootstrap:v1';
+const VISITOR_STORAGE_KEY = 'ytm:visitorData:v1';
+const GUEST_PROFILE_STORAGE_KEY = 'ytm:guestProfile:v1';
 const SONGS_SEARCH_PARAMS = 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D';
 
 function createTtlCache(ttlMs, maxEntries) {
@@ -50,6 +56,56 @@ function dedupe(inflight, key, fn) {
 let host, bootstrapPromise, playerScriptPromise, playerScriptUrl, wwwVisitorData, wwwVisitorDataExpires = 0;
 let cookie = null;
 let lastWorkingGuestProfile = 0;
+let guestProfileLoaded = false;
+let poTokenUnavailableUntil = 0;
+const homeSnapshotServedKeys = new Set();
+const librarySnapshotServedKeys = new Set();
+
+async function storageGet(key) {
+  if (typeof host?.storage?.get !== 'function') return null;
+  try { return await host.storage.get(key); } catch { return null; }
+}
+
+async function storageSet(key, value) {
+  if (typeof host?.storage?.set !== 'function') return;
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized.length > MAX_STORAGE_ENTRY_BYTES) return;
+    await host.storage.set(key, value);
+  } catch {}
+}
+
+async function storageRemove(key) {
+  if (typeof host?.storage?.remove === 'function') {
+    try { await host.storage.remove(key); } catch {}
+  } else if (typeof host?.storage?.set === 'function') {
+    try { await host.storage.set(key, null); } catch {}
+  }
+}
+
+function sessionStorageTag(sessionCookie) {
+  return sessionCookie ? 'auth' : 'guest';
+}
+
+function homeStorageKey(sessionCookie, request) {
+  const lang = String(request?.language ?? '').toLowerCase() || 'default';
+  const country = String(request?.country ?? '').toUpperCase() || 'default';
+  return ('ytm:home:v1:' + sessionStorageTag(sessionCookie) + ':' + lang + ':' + country).slice(0, 120);
+}
+
+function libraryStorageKey(sessionCookie, likedSongsOnly) {
+  return ('ytm:library:v1:' + sessionStorageTag(sessionCookie) + ':' + (likedSongsOnly ? 'liked' : 'all')).slice(0, 120);
+}
+
+async function ensureGuestProfileLoaded() {
+  if (guestProfileLoaded) return;
+  guestProfileLoaded = true;
+  const saved = await storageGet(GUEST_PROFILE_STORAGE_KEY);
+  const idx = Number(saved?.index);
+  if (Number.isInteger(idx) && idx >= 0 && idx < GUEST_PLAYER_PROFILES.length) {
+    lastWorkingGuestProfile = idx;
+  }
+}
 const players = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
 const videoPlayers = createTtlCache(PLAYER_CACHE_TTL_MS, 100);
 const searchCache = createTtlCache(SEARCH_CACHE_TTL_MS, 100);
@@ -98,14 +154,30 @@ const GUEST_PLAYER_PROFILES = [
   },
 ];
 
+async function refreshBootstrapFromNetwork() {
+  const response = await host.http({url:'https://music.youtube.com/sw.js_data',followRedirects:true,maxBytes:2097152,timeoutMs:8000});
+  if (response.status !== 200) throw Error('YouTube Music bootstrap HTTP '+response.status);
+  const context = guestMusicContext(response.body);
+  if (!context?.client?.clientName || !context.client.clientVersion) throw Error('BOOTSTRAP_UNAVAILABLE');
+  const visitorData = extractVisitorData(response.body);
+  const result = {context, visitorData};
+  await storageSet(BOOTSTRAP_STORAGE_KEY, {...result, savedAt: Date.now()});
+  return result;
+}
+
 async function bootstrap() {
   if (!bootstrapPromise) bootstrapPromise = (async () => {
-    const response = await host.http({url:'https://music.youtube.com/sw.js_data',followRedirects:true,maxBytes:2097152,timeoutMs:8000});
-    if (response.status !== 200) throw Error('YouTube Music bootstrap HTTP '+response.status);
-    const context = guestMusicContext(response.body);
-    if (!context?.client?.clientName || !context.client.clientVersion) throw Error('BOOTSTRAP_UNAVAILABLE');
-    const visitorData = extractVisitorData(response.body);
-    return {context, visitorData};
+    const persisted = await storageGet(BOOTSTRAP_STORAGE_KEY);
+    const hasPersisted = persisted?.context?.client?.clientName && persisted.context.client.clientVersion
+      && Number(persisted.savedAt) > 0 && (Date.now() - Number(persisted.savedAt)) < PERSIST_TTL_MS;
+    if (hasPersisted) {
+      const value = {context: persisted.context, visitorData: persisted.visitorData ?? null};
+      void refreshBootstrapFromNetwork().then(fresh => {
+        bootstrapPromise = Promise.resolve(fresh);
+      }).catch(() => {});
+      return value;
+    }
+    return refreshBootstrapFromNetwork();
   })().catch(error => { bootstrapPromise = null; throw error; });
   return bootstrapPromise;
 }
@@ -113,6 +185,12 @@ async function bootstrap() {
 async function guestVisitorData(forceWww = false) {
   if (!forceWww && wwwVisitorData && wwwVisitorDataExpires > Date.now()) return wwwVisitorData;
   if (!forceWww) {
+    const persisted = await storageGet(VISITOR_STORAGE_KEY);
+    if (persisted?.value && Number(persisted.expiresAt) > Date.now()) {
+      wwwVisitorData = persisted.value;
+      wwwVisitorDataExpires = Number(persisted.expiresAt);
+      return wwwVisitorData;
+    }
     const config = await bootstrap().catch(() => null);
     return config?.visitorData ?? null;
   }
@@ -123,6 +201,7 @@ async function guestVisitorData(forceWww = false) {
       if (vd) {
         wwwVisitorData = vd;
         wwwVisitorDataExpires = Date.now() + 10 * 60 * 1000;
+        await storageSet(VISITOR_STORAGE_KEY, {value: vd, expiresAt: wwwVisitorDataExpires});
         return vd;
       }
     }
@@ -177,9 +256,10 @@ const BOTGUARD_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
 
 async function mintPoTokens(videoIdValue, visitorDataValue) {
   if (typeof host?.call !== 'function') return null;
+  if (Date.now() < poTokenUnavailableUntil) return null;
   const key = String(videoIdValue ?? '') + '|' + String(visitorDataValue ?? '');
   const cached = poTokenCache.get(key);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) return cached?.failed ? null : cached;
   return dedupe(inflightPoTokens, key, async () => {
     try {
       let timer;
@@ -192,11 +272,16 @@ async function mintPoTokens(videoIdValue, visitorDataValue) {
         new Promise(resolve => { timer = setTimeout(() => resolve(null), PO_TOKEN_TIMEOUT_MS); }),
       ]).finally(() => clearTimeout(timer));
       if (res && (res.poToken || res.sessionPoToken)) {
+        poTokenUnavailableUntil = 0;
         poTokenCache.set(key, res);
         return res;
       }
+      poTokenUnavailableUntil = Date.now() + PO_TOKEN_FAILURE_BACKOFF_MS;
+      poTokenCache.set(key, {failed: true});
     } catch {
-      // Host does not support BotGuard attestation
+      // Host does not support BotGuard attestation or it failed; back off so playback never stalls
+      poTokenUnavailableUntil = Date.now() + PO_TOKEN_FAILURE_BACKOFF_MS;
+      poTokenCache.set(key, {failed: true});
     }
     return null;
   });
@@ -208,6 +293,7 @@ function appendPoToken(url, poToken) {
 }
 
 async function fetchGuestPlayer(id, requireVideo = false, attestation = undefined) {
+  await ensureGuestProfileLoaded();
   const config = await bootstrap();
   const language = (await host.settings.get('contentLanguage')) || config.context.client.hl || 'en';
   const country = (await host.settings.get('contentCountry')) || config.context.client.gl || 'US';
@@ -253,7 +339,11 @@ async function fetchGuestPlayer(id, requireVideo = false, attestation = undefine
         if (parsed.videoDetails?.videoId && parsed.videoDetails.videoId !== id) continue;
         const ok = requireVideo ? Boolean(selectVideo(parsed, {maxHeight:2160})) : hasDirectPlayableAudio(parsed);
         if (ok) {
-          lastWorkingGuestProfile = GUEST_PLAYER_PROFILES.indexOf(profile);
+          const workingIndex = GUEST_PLAYER_PROFILES.indexOf(profile);
+          if (workingIndex !== lastWorkingGuestProfile) {
+            lastWorkingGuestProfile = workingIndex;
+            void storageSet(GUEST_PROFILE_STORAGE_KEY, {index: workingIndex, savedAt: Date.now()});
+          }
           return parsed;
         }
         const status = parsed.playabilityStatus?.status;
@@ -406,12 +496,14 @@ async function resolveMusicVideoId(track) {
 }
 
 const YTM_VERSION_TAG_RE = /\b(remix|live|acoustic|instrumental|karaoke|sped up|slowed|nightcore|cover)\b/g;
-const YTM_NOISE_RE = /(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+music)?\s+(?:audio|video)|lyric(?:s)?(?:\s+video)?|visuali[sz]er|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|from\s+["“'].+["”'])\s*$/i;
+const YTM_NOISE_RE = /(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+music)?\s+(?:audio|video)|lyric(?:s)?(?:\s+video)?|visuali[sz]er|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|from\s+["“'].+["”']|original\s+motion\s+picture\s+soundtrack|(?:explicit|clean)(?:\s+version)?|(?:deluxe|expanded|special|anniversary|collector'?s?)\s+edition|bonus\s+track|album\s+version|single\s+version)\s*$/i;
+const YTM_EDITION_INNER_RE = /^(?:explicit|clean|explicit\s+version|clean\s+version|(?:deluxe|expanded|special|anniversary|standard|collector'?s?)\s*(?:edition|version)?|bonus\s+track|album\s+version|single\s+version|original\s+soundtrack|original\s+motion\s+picture\s+soundtrack|soundtrack|ost|remaster(?:ed)?(?:\s+\d{4})?|\d{4}\s+remaster(?:ed)?)$/i;
 const YTM_FEAT_RE = /\b(?:feat\.?|ft\.?|featuring|prod\.?)\s+.*$/i;
 const YTM_ARTIST_SPLIT_RE = /\s*(?:,|;|\/|&|\+|×|\s+x\s+|\s+and\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+)\s*/i;
 
 function normalizeMatchText(value) {
   return String(value ?? '')
+    .replace(/ß/g, 'ss')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
@@ -422,8 +514,8 @@ function normalizeMatchText(value) {
 function cleanMatchTitle(value) {
   return String(value ?? '')
     .replace(/\(([^)]*)\)|\[([^]]*)]|（([^）]*)）|【([^】]*)】/g, (full, a, b, c, d) => {
-      const inner = a || b || c || d || '';
-      return (YTM_NOISE_RE.test(' ' + inner) || YTM_FEAT_RE.test(inner) || /^from\s+/i.test(inner.trim())) ? ' ' : full;
+      const inner = (a || b || c || d || '').trim();
+      return (YTM_NOISE_RE.test(' ' + inner) || YTM_EDITION_INNER_RE.test(inner) || YTM_FEAT_RE.test(inner) || /^from\s+/i.test(inner) || /soundtrack/i.test(inner)) ? ' ' : full;
     })
     .replace(YTM_NOISE_RE, ' ')
     .replace(YTM_FEAT_RE, ' ')
@@ -572,11 +664,7 @@ async function resolveCrossProviderVideoId(request) {
 }
 
 const LIBRARY_CATEGORIES=['FEmusic_liked_videos','FEmusic_liked_albums','FEmusic_library_corpus_artists','FEmusic_liked_playlists'];
-async function accountLibrary(request) {
-  const session=cookie;
-  if (!session) return {items:[],complete:true};
-  const categories=request.likedSongsOnly ? ['VLLM'] : LIBRARY_CATEGORIES;
-  const prefix=request.likedSongsOnly ? 'ytm-likes:' : 'ytm-library:';
+async function fetchLibraryPage(request, session, categories, prefix) {
   let cursor={section:0};
   if (request.continuation != null) {
     if (typeof request.continuation!=='string' || !request.continuation.startsWith(prefix) || request.continuation.length>16384) throw Error('INVALID_CONTINUATION');
@@ -596,7 +684,33 @@ async function accountLibrary(request) {
     : cursor.section+1<categories.length ? {section:cursor.section+1} : null;
   const items=request.likedSongsOnly ? result.items.map(item => item.track
     ? {...item,track:{...item.track,extras:{...item.track.extras,likeStatus:'LIKE'}}} : item) : result.items;
-  return {...result,items,continuation:next ? prefix+JSON.stringify(next) : null};
+  const pageResult = {...result,items,continuation:next ? prefix+JSON.stringify(next) : null};
+  if (request.continuation == null && pageResult.complete && pageResult.items.length > 0 && cookie === session) {
+    await storageSet(libraryStorageKey(session, Boolean(request.likedSongsOnly)), {
+      items: pageResult.items, continuation: pageResult.continuation, complete: pageResult.complete, savedAt: Date.now()
+    });
+  }
+  return pageResult;
+}
+
+async function accountLibrary(request) {
+  const session=cookie;
+  if (!session) return {items:[],complete:true};
+  const categories=request.likedSongsOnly ? ['VLLM'] : LIBRARY_CATEGORIES;
+  const prefix=request.likedSongsOnly ? 'ytm-likes:' : 'ytm-library:';
+  if (request.continuation == null) {
+    const lKey = libraryStorageKey(session, Boolean(request.likedSongsOnly));
+    const persisted = await storageGet(lKey);
+    const hasSnapshot = Array.isArray(persisted?.items) && persisted.items.length > 0
+      && Number(persisted.savedAt) > 0 && (Date.now() - Number(persisted.savedAt)) < PERSIST_TTL_MS;
+    if (hasSnapshot && !librarySnapshotServedKeys.has(lKey)) {
+      librarySnapshotServedKeys.add(lKey);
+      void fetchLibraryPage(request, session, categories, prefix).catch(() => {});
+      return {items: persisted.items, continuation: persisted.continuation ?? null, complete: Boolean(persisted.complete)};
+    }
+    librarySnapshotServedKeys.add(lKey);
+  }
+  return fetchLibraryPage(request, session, categories, prefix);
 }
 
 function decodeJsSingleQuoted(raw) {
@@ -679,6 +793,8 @@ globalThis.plugin = {
         inflightSearches.clear();
         inflightCatalog.clear();
         inflightPoTokens.clear();
+        homeSnapshotServedKeys.clear();
+        librarySnapshotServedKeys.clear();
         const state = {loggedIn:true,accountName:name};
         host.loginState(state);
         return state;
@@ -695,14 +811,44 @@ globalThis.plugin = {
         inflightSearches.clear();
         inflightCatalog.clear();
         inflightPoTokens.clear();
+        homeSnapshotServedKeys.clear();
+        librarySnapshotServedKeys.clear();
+        await storageRemove(libraryStorageKey('auth', false));
+        await storageRemove(libraryStorageKey('auth', true));
         host.loginState({loggedIn:false});
       }
     });
     host.home(async request => {
       const session = cookie;
-      const response = await api('browse',request.continuation ? {continuation:request.continuation} : {browseId:'FEmusic_home'},null,session,request);
-      if (cookie !== session) throw Error('ACCOUNT_CHANGED');
-      return {shelves:home(response),continuation:homeContinuation(response)};
+      const isInitial = !request.continuation;
+      const hKey = isInitial ? homeStorageKey(session, request) : null;
+      const fetchLiveHome = async () => {
+        const response = await api('browse',request.continuation ? {continuation:request.continuation} : {browseId:'FEmusic_home'},null,session,request);
+        if (cookie !== session) throw Error('ACCOUNT_CHANGED');
+        const pageResult = {shelves:home(response),continuation:homeContinuation(response)};
+        if (isInitial && pageResult.shelves.length > 0 && cookie === session) {
+          await storageSet(hKey, {...pageResult, savedAt: Date.now()});
+        }
+        return pageResult;
+      };
+      if (isInitial) {
+        const persisted = await storageGet(hKey);
+        const hasSnapshot = Array.isArray(persisted?.shelves) && persisted.shelves.length > 0
+          && Number(persisted.savedAt) > 0 && (Date.now() - Number(persisted.savedAt)) < PERSIST_TTL_MS;
+        if (hasSnapshot && !homeSnapshotServedKeys.has(hKey)) {
+          homeSnapshotServedKeys.add(hKey);
+          void fetchLiveHome().catch(() => {});
+          return {shelves: persisted.shelves, continuation: persisted.continuation ?? null};
+        }
+        homeSnapshotServedKeys.add(hKey);
+        try {
+          return await fetchLiveHome();
+        } catch (error) {
+          if (hasSnapshot) return {shelves: persisted.shelves, continuation: persisted.continuation ?? null};
+          throw error;
+        }
+      }
+      return fetchLiveHome();
     });
     host.search('youtube-music.search',async request => String(request.query ?? '').trim()
       ? searchWithFallback(String(request.query).trim(), request.limit) : {tracks:[]});
@@ -846,6 +992,10 @@ globalThis.plugin = {
   dispose() {
     cookie = null;
     lastWorkingGuestProfile = 0;
+    guestProfileLoaded = false;
+    poTokenUnavailableUntil = 0;
+    homeSnapshotServedKeys.clear();
+    librarySnapshotServedKeys.clear();
     players.clear();
     videoPlayers.clear();
     searchCache.clear();

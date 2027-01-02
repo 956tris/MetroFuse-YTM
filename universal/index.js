@@ -52,6 +52,7 @@ const inflightPlayers = new Map();
 const inflightVideoPlayers = new Map();
 const inflightSearches = new Map();
 const counterpartCache = new Map();
+const crossMatchCache = new Map();
 
 // Multi-client guest player profiles ordered for full-song streaming past 1 MiB / 60s.
 const GUEST_PLAYER_PROFILES = [
@@ -329,6 +330,117 @@ async function resolveMusicVideoId(track) {
   return resolved;
 }
 
+const YTM_VERSION_TAG_RE = /\b(remix|live|acoustic|instrumental|karaoke|sped up|slowed|nightcore|cover)\b/g;
+
+function normalizeMatchText(value) {
+  return String(value ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function extractMatchVersionTags(value) {
+  const norm = normalizeMatchText(value);
+  const tags = [];
+  let m;
+  YTM_VERSION_TAG_RE.lastIndex = 0;
+  while ((m = YTM_VERSION_TAG_RE.exec(norm)) !== null) {
+    if (!tags.includes(m[1])) tags.push(m[1]);
+  }
+  return tags;
+}
+
+function scoreCrossMatch(wantedTitle, wantedArtist, wantedDurMs, candidate) {
+  const wt = normalizeMatchText(wantedTitle);
+  const ct = normalizeMatchText(candidate?.title);
+  if (!wt || !ct) return 0;
+
+  let score = 0;
+  if (wt === ct) score += 60;
+  else if ((` ${ct} `).includes(` ${wt} `) || (` ${wt} `).includes(` ${ct} `)) score += 40;
+  else {
+    const wTokens = wt.split(' ').filter(Boolean);
+    const cSet = new Set(ct.split(' ').filter(Boolean));
+    const shared = wTokens.filter(t => cSet.has(t)).length;
+    const ratio = wTokens.length ? shared / Math.max(wTokens.length, cSet.size) : 0;
+    if (ratio < 0.6) return 0;
+    score += Math.round(45 * ratio);
+  }
+
+  const wa = normalizeMatchText(wantedArtist);
+  const ca = normalizeMatchText(candidate?.artist);
+  if (wa && ca) {
+    if (wa === ca) score += 40;
+    else if ((` ${ca} `).includes(` ${wa} `) || (` ${wa} `).includes(` ${ca} `)) score += 28;
+    else {
+      const wToks = wa.split(' ').filter(Boolean);
+      const cSet = new Set(ca.split(' ').filter(Boolean));
+      const shared = wToks.filter(t => cSet.has(t)).length;
+      const ratio = wToks.length ? shared / Math.max(wToks.length, cSet.size) : 0;
+      if (ratio >= 0.5) score += Math.round(25 * ratio);
+    }
+  }
+
+  const wVers = extractMatchVersionTags(wantedTitle);
+  const cVers = extractMatchVersionTags(candidate?.title);
+  if (wVers.some(t => !cVers.includes(t)) || cVers.some(t => !wVers.includes(t))) {
+    return 0;
+  }
+
+  const rawCDur = Number(candidate?.duration ?? candidate?.durationMs ?? 0) || 0;
+  const cDurMs = rawCDur > 0 && rawCDur < 10000 ? rawCDur * 1000 : rawCDur;
+  if (wantedDurMs > 0 && cDurMs > 0) {
+    const diff = Math.abs(wantedDurMs - cDurMs);
+    if (diff > 15000) return 0;
+    if (diff <= 3000) score += 15;
+    else if (diff <= 7000) score += 8;
+  }
+
+  return score;
+}
+
+async function resolveCrossProviderVideoId(request) {
+  let loaded = null;
+  if (typeof host?.track === 'function') {
+    try { loaded = await host.track(request?.identity); } catch { loaded = null; }
+  }
+  const meta = request?.configuration?.track ?? request?.track ?? loaded ?? request?.configuration;
+  const title = String(meta?.title ?? '').trim();
+  const artist = String(meta?.artist ?? '').trim();
+  const rawDur = Number(meta?.durationMillis ?? meta?.durationMs ?? meta?.duration ?? 0) || 0;
+  const durationMs = rawDur > 0 && rawDur < 10000 ? rawDur * 1000 : rawDur;
+  if (!title) return null;
+
+  const key = `${normalizeMatchText(title)}|${normalizeMatchText(artist)}|${Math.round(durationMs / 1000)}`;
+  const cached = crossMatchCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.value;
+
+  let matched = null;
+  try {
+    const q = [title, artist].filter(Boolean).join(' ').trim();
+    const res = await searchWithFallback(q, 10);
+    let bestScore = 59;
+    for (const candidate of res?.tracks ?? []) {
+      const score = scoreCrossMatch(title, artist, durationMs, candidate);
+      if (score > bestScore) {
+        const cid = trackVideoId(candidate);
+        if (cid) {
+          bestScore = score;
+          matched = cid;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  crossMatchCache.set(key, {value: matched, expires: Date.now() + (matched ? 20 * 60 * 1000 : 60 * 1000)});
+  while (crossMatchCache.size > 200) crossMatchCache.delete(crossMatchCache.keys().next().value);
+  return matched;
+}
+
 const LIBRARY_CATEGORIES=['FEmusic_liked_videos','FEmusic_liked_albums','FEmusic_library_corpus_artists','FEmusic_liked_playlists'];
 async function accountLibrary(request) {
   const session=cookie;
@@ -506,7 +618,8 @@ globalThis.plugin = {
         fields,confidence:1};
     });
     host.audioSource('youtube-music.audio',{transports:['RANGE_HTTP']},async request => {
-      const id = videoId(request.identity);
+      let id = videoId(request.identity);
+      if (!id) id = await resolveCrossProviderVideoId(request);
       if (!id) return {error:{code:'IDENTITY_REQUIRED'}};
       if (!await host.settings.get('audioEnabled')) return {error:{code:'AUDIO_DISABLED'}};
       if (request.quality?.lossless) return {error:{code:'LOSSLESS_UNAVAILABLE'}};
@@ -596,6 +709,7 @@ globalThis.plugin = {
     inflightVideoPlayers.clear();
     inflightSearches.clear();
     counterpartCache.clear();
+    crossMatchCache.clear();
     bootstrapPromise = null;
     playerScriptPromise = null;
     playerScriptUrl = null;

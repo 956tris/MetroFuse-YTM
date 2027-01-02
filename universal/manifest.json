@@ -1,7 +1,7 @@
 {
   "id": "metrofuse.youtube-music",
   "name": "YouTube Music (JavaScript)",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "MetroFuse and MetroList contributors",
   "api": "1.1.0",
   "runtime": "javascript",
